@@ -248,10 +248,6 @@ limitations are tracked in [ISSUES.md](ISSUES.md).
   particular signal is governed by laws such as the DMCA (17 U.S.C. 1201) and
   the EU Information Society Directive (Art. 6) and by the terms of the
   content's licence. That is between you and the rights holders.
-- **Vendor assets.** The standby overlay bitmaps in `assets/` are AVerMedia's
-  artwork, reproduced so the presentation matches the official driver.
-  Copyright remains with AVerMedia; remove them if that is a problem for your
-  distribution.
 - **No warranty.** Provided "as is", without warranty of any kind. See
   [LICENSE.md](LICENSE.md).
 
@@ -264,5 +260,4 @@ Sawczuk (ChrisAJS), and built on:
 * [SDL3](https://www.libsdl.org/)
 * [V4L2Loopback](https://github.com/umlaeute/v4l2loopback)
 * [Catch2](https://github.com/catchorg/Catch2)
-* [AVerMedia](https://www.avermedia.com/) for the ExtremeCap U3 hardware and
-  the standby overlay artwork in `assets/` (see [Legal](#legal))
+* [AVerMedia](https://www.avermedia.com/) for the ExtremeCap U3 hardware

@@ -313,7 +313,6 @@ namespace sdl {
         _rgbaBuffer = new uint32_t[_rgbaCapacity];
 
         updateTextureFormat();
-        loadSplashBitmaps();
         loadFont();
         updateWindowTitle();
 
@@ -1473,70 +1472,6 @@ namespace sdl {
         }
     }
 
-    void SdlVideoOutput::loadSplashBitmaps() {
-        if (!_renderer) return;
-
-        // The AVerMedia standby overlays from the official Windows/macOS
-        // driver package. Slot 0 = no signal (no TMDS lock / no cable),
-        // slot 1 = out of range (locked but the geometry cannot be captured,
-        // e.g. 4K or >2.304M-pixel PC timings). CV-27: previously only the
-        // no-signal bitmap was loaded, so an out-of-range input showed "no
-        // signal" like the official driver's first revision.
-        const char *kSplashFiles[] = {
-            "aver_custom_no_signal.bmp",
-            "aver_custom_out_of_range.bmp",
-        };
-
-        std::vector<std::string> dirs;
-        dirs.emplace_back("");        // relative to the current working directory
-        dirs.emplace_back("./");
-
-        // CV-18: the executable normally lives in build/src/cli, so walking up a
-        // few parents is what actually finds the in-tree assets/ folder. The
-        // previous list only reached two levels and missed it when run from the
-        // build directory (which is why the blue procedural fallback appeared).
-        if (const char *basePath = SDL_GetBasePath()) {
-            std::string base(basePath);
-            dirs.push_back(base);
-            for (int i = 1; i <= 4; ++i) {
-                base += "../";
-                dirs.push_back(base);
-            }
-        }
-
-        dirs.emplace_back("/usr/local/share/cv710userspace/");
-        dirs.emplace_back("/usr/share/cv710userspace/");
-
-        for (size_t i = 0; i < sizeof(kSplashFiles) / sizeof(kSplashFiles[0]); ++i) {
-            const std::string file = kSplashFiles[i];
-            for (const auto &dir : dirs) {
-                // CV-28d: try the bare name first (installed layouts keep the
-                // files directly in share/cv710userspace), then the in-tree
-                // assets/ folder. CV-27's refactor dropped the assets/ prefix,
-                // so a run from the repo root never found the bitmaps and fell
-                // back to the text splash.
-                for (const char *prefix : {"", "assets/"}) {
-                    std::string path = dir + prefix + file;
-                    SDL_Surface *surf = SDL_LoadBMP(path.c_str());
-                    if (!surf) continue;
-                    _splashTextures[i] = SDL_CreateTextureFromSurface(_renderer, surf);
-                    SDL_DestroySurface(surf);
-                    if (_splashTextures[i]) {
-                        printf("[Video] Loaded standby splash bitmap: %s\n", path.c_str());
-                        fflush(stdout);
-                        SDL_SetTextureScaleMode(_splashTextures[i], SDL_SCALEMODE_LINEAR);
-                        break;
-                    }
-                }
-                if (_splashTextures[i]) break;
-            }
-            if (!_splashTextures[i]) {
-                fprintf(stderr, "[Video] Standby splash bitmap not found: %s "
-                                "(searched CWD, executable parents, and assets/)\n", file.c_str());
-            }
-        }
-    }
-
     void SdlVideoOutput::loadFont() {
         if (!_renderer) return;
 
@@ -1554,8 +1489,7 @@ namespace sdl {
             fprintf(stderr, "[Video] CV710_FONT=%s could not be loaded; searching defaults\n", env);
         }
 
-        // Optional bundled font (assets/fonts/ui.ttf), using the same base-path
-        // walk as the standby bitmap so an in-tree assets/ folder is found.
+        // Try the bundled font relative to the executable and working directory.
         std::vector<std::string> dirs;
         dirs.emplace_back("");
         dirs.emplace_back("./");
@@ -1607,37 +1541,16 @@ namespace sdl {
         SDL_SetRenderDrawColor(_renderer, 0, 0, 0, 255);
         SDL_RenderClear(_renderer);
 
-        // The AVerMedia standby bitmap is the whole standby screen; no textual
-        // status states are overlaid. The same image is shown while initialising,
-        // while unlocked and while waiting for the first frame. CV-27: pick the
-        // vendor "no signal" vs "out of range" artwork from the measured state,
-        // mirroring the official drivers (and the kernel port's avm_signal_ok).
-        SDL_Texture *splash = nullptr;
-        if (_splashTextures[1] && _metrics.signalInfo.outOfRange) {
-            splash = _splashTextures[1];
-        } else if (_splashTextures[0]) {
-            splash = _splashTextures[0];
-        } else {
-            splash = _splashTextures[1];
-        }
-        if (splash) {
-            const float splashW = 640.0f;
-            const float splashH = 480.0f;
-            const float dstX = (static_cast<float>(winW) - splashW) / 2.0f;
-            const float dstY = (static_cast<float>(winH) - splashH) / 2.0f;
-            SDL_FRect dstRect{dstX, dstY, splashW, splashH};
-            SDL_RenderTexture(_renderer, splash, nullptr, &dstRect);
-        } else {
-            // Minimal fallback when the asset is missing: device name on black,
-            // no status text.
-            SDL_SetRenderScale(_renderer, 2.0f, 2.0f);
-            SDL_SetRenderDrawColor(_renderer, 200, 208, 220, 255);
-            SDL_RenderDebugText(_renderer,
-                                (static_cast<float>(winW) / 2.0f - 120.0f) / 2.0f,
-                                (static_cast<float>(winH) / 2.0f) / 2.0f,
-                                "AVerMedia ExtremeCap U3 (CV710)");
-        }
-
+        const char *message = _metrics.signalInfo.outOfRange
+                                  ? "HDMI mode out of range"
+                                  : "No HDMI signal";
+        const float width = std::strlen(message) * SDL_DEBUG_TEXT_FONT_CHARACTER_SIZE;
+        const float height = SDL_DEBUG_TEXT_FONT_CHARACTER_SIZE;
+        const float scale = std::min(2.0f, static_cast<float>(winW) / width);
+        SDL_SetRenderScale(_renderer, scale, scale);
+        SDL_SetRenderDrawColor(_renderer, 232, 238, 248, 255);
+        SDL_RenderDebugText(_renderer, (winW / scale - width) / 2.0f,
+                            (winH / scale - height) / 2.0f, message);
         SDL_SetRenderScale(_renderer, 1.0f, 1.0f);
     }
 
@@ -1650,13 +1563,6 @@ namespace sdl {
         std::vector<uint32_t>().swap(_yuy2ScaledBuffer);
 
         _textRenderer.destroy();
-        for (SDL_Texture *tex : _splashTextures) {
-            if (tex) {
-                SDL_DestroyTexture(tex);
-            }
-        }
-        _splashTextures[0] = nullptr;
-        _splashTextures[1] = nullptr;
         if (_texture) {
             SDL_DestroyTexture(_texture);
             _texture = nullptr;

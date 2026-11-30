@@ -70,7 +70,6 @@ namespace sdl {
         void renderDiagnosticHud(uint8_t alpha);
         void renderToast(uint8_t alpha);
         void updateTextureFormat();
-        void loadSplashBitmaps();
         void loadFont();
         void noteTextureUpdateError();
         void convertYuy2ToRgba(const uint32_t *src, uint32_t *dst, int srcWidth, int dstWidth, int dstHeight, int step);
@@ -78,11 +77,6 @@ namespace sdl {
         SDL_Window *_window{nullptr};
         SDL_Renderer *_renderer{nullptr};
         SDL_Texture *_texture{nullptr};
-        // Vendor standby overlays; index 0 = no signal, 1 = out of range
-        // (matches the official driver package bitmaps). The package also
-        // ships hdcp-/content-protection bitmaps, but nothing polls the
-        // ADV7604 HDCP map yet, so they are not loaded.
-        SDL_Texture *_splashTextures[2]{nullptr, nullptr};
         SdlTextRenderer _textRenderer;
         lgx2::VideoScale _targetScale{lgx2::VideoScale::Full};
 
