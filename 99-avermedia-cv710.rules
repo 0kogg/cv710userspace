@@ -1,4 +1,5 @@
-# Allow only members of plugdev to drive the capture device.  MODE="0666"
-# used to give every local user read/write access to the USB device.
-SUBSYSTEM=="usb", ATTRS{idVendor}=="07ca", ATTRS{idProduct}=="4710", GROUP="plugdev", MODE="0660"
-SUBSYSTEM=="usb", ATTRS{idVendor}=="07ca", ATTRS{idProduct}=="0710", GROUP="plugdev", MODE="0660"
+# Grant access to the currently logged-in user via systemd logind.  This
+# avoids world-writable MODE="0666" and works on systems without a plugdev
+# group (e.g. Fedora), where a GROUP="plugdev" rule would grant nobody.
+SUBSYSTEM=="usb", ATTRS{idVendor}=="07ca", ATTRS{idProduct}=="4710", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="07ca", ATTRS{idProduct}=="0710", TAG+="uaccess"
