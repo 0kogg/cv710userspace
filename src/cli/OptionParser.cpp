@@ -156,7 +156,7 @@ bool app::OptionParser::process(int argc, char **argv) {
                     "\t-g Output video only\n"
                     "\t-f Use a fake USB stream containing unprocessed frames from a dump.bin file\n"
                     "\t-S SCALE\tSpecify the output scaling (1, 2, 4)\n"
-                    "\t-c COLORSPACE\tSpecify initial colorspace (auto, bt709, bt709full, bt601, bt601full, uyvy, yuy2)\n"
+                    "\t-c COLOR\tSpecify initial colorspace (auto, bt709, bt709full, bt601, bt601full, uyvy, yuy2)\n"
                     "\t-i INPUT\tSpecify initial video input source (hdmi)\n"
                     "\t-b, --fast-start\tUse the trimmed bootstrap (default; same final register state)\n"
                     "\t-B, --full-bootstrap\tForce the full capture replay (slow: ~7100 transfers)\n"
