@@ -1,9 +1,12 @@
 #include "V4LFrameOutput.h"
 
+#include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <stdexcept>
+#include <thread>
 #include <unistd.h>
 #include <sys/ioctl.h>
 #include <linux/videodev2.h>
@@ -96,13 +99,47 @@ void v4l::V4LFrameOutput::videoFrameAvailable(uint32_t *image) {
 void v4l::V4LFrameOutput::display() {
     // CV-17: never re-write the same frame. Previously this ran on every
     // main-loop iteration (~CPU speed) and flooded the loopback device.
-    if (!_newFrame || _frameBytes == 0) return;
+    if (!_newFrame || _frameBytes == 0 || _v4l2fd == -1 || !_frameBuffer) return;
     _newFrame = false;
 
-    ssize_t bytesWritten = write(_v4l2fd, _frameBuffer, _frameBytes);
-    if (bytesWritten < 0 || static_cast<size_t>(bytesWritten) < _frameBytes) {
-        printf("[V4L] Only wrote %ld of %zu bytes\n", static_cast<long>(bytesWritten), _frameBytes);
-        fflush(stdout);
+    size_t totalWritten = 0;
+    int eagainRetries = 0;
+    constexpr int kMaxEagainRetries = 10;
+
+    while (totalWritten < _frameBytes) {
+        ssize_t n = write(_v4l2fd, _frameBuffer + totalWritten, _frameBytes - totalWritten);
+        if (n > 0) {
+            totalWritten += static_cast<size_t>(n);
+            eagainRetries = 0;
+            continue;
+        }
+        if (n == 0) {
+            fprintf(stderr, "[V4L] Short write (EOF after %zu of %zu bytes); stopping V4L2 output\n",
+                    totalWritten, _frameBytes);
+            shutdownVideo();
+            throw std::runtime_error("V4L2 loopback write returned 0 (device closed)");
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            if (++eagainRetries <= kMaxEagainRetries) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                continue;
+            }
+            fprintf(stderr, "[V4L] Write timed out with EAGAIN after %zu of %zu bytes\n",
+                    totalWritten, _frameBytes);
+            if (totalWritten > 0) {
+                shutdownVideo();
+                throw std::runtime_error("V4L2 loopback write stalled mid-frame (EAGAIN)");
+            }
+            return;
+        }
+        int err = errno;
+        fprintf(stderr, "[V4L] Write failed after %zu of %zu bytes: %s\n",
+                totalWritten, _frameBytes, strerror(err));
+        shutdownVideo();
+        throw std::runtime_error(std::string("V4L2 loopback write failed: ") + strerror(err));
     }
 }
 

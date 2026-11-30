@@ -28,7 +28,7 @@
 
 ## Performance and Pipeline Enhancements (Feasible Implementations)
 - [~] **GPU-Accelerated Zero-Copy Shaders** — **shipped as an opt-in mode**:
-  - The `Direct_YUY2` colorspace mode already uploads raw YUY2 macropixels as an `SDL_PIXELFORMAT_YUY2` texture and lets SDL/the GPU do the YUV→RGB conversion (near-zero CPU). Select it via `-c yuy2` / `--colorspace yuy2`. It is not the default because the GPU path uses standard chroma reconstruction and cannot replicate the CV-09 co-sited reconstruction used by the CPU path.
+  - The `Direct_YUY2` colorspace mode already uploads raw YUY2 macropixels as an `SDL_PIXELFORMAT_YUY2` texture and lets SDL/the GPU do the YUV→RGB conversion (near-zero CPU). Select it via `-c yuy2`. It is not the default because the GPU path uses standard chroma reconstruction and cannot replicate the CV-09 co-sited reconstruction used by the CPU path.
 - [x] **SIMD AVX2 Intrinsics**: `convertYuy2ToRgba` now has a runtime-dispatched AVX2 row converter (8 macropixels/iteration, `_mm256_*`) that is bit-for-bit identical to the scalar path (including CV-09). **NEON for ARM64 is now also implemented** (`convertRowNeon`, 4 macropixels/iteration) and both SIMD paths are protected by a one-shot runtime bit-exactness self-check against the scalar reference (falls back to scalar on any mismatch).
 
 - [x] **Dynamic V4L2 Loopback Format Re-negotiation**: `V4LFrameOutput` now renegotiates `VIDIOC_S_FMT` when the incoming geometry changes and only writes on new frames (CV-17). A consumer holding a fixed format is detected and mismatched frames are dropped instead of corrupting the stream.
@@ -62,10 +62,10 @@
 - [x] Removed the startup "blue flash": the standby screen is held until the receiver reports a valid, locked signal with known geometry for a short settle period, then the first frame cross-fades in (CV-18/18b).
 - [x] Resolved audio stuttering and pops by eliminating destructive playback buffer clears on video frame drops.
 - [x] Eliminated 720p false-classification oscillation loop and texture allocation crash by applying narrow tolerance bands and 5-frame hysteresis.
-- [x] Expanded USB queue depth to 128 transfers (~256 MB buffer) and pipeline depth to 16.
+- [x] Bounded USB queue depth to 32 transfers (`MAX_QUEUE_DEPTH = 32`, drop-oldest overload policy) and pipeline depth to 7 (`PIPELINE_DEPTH = 7`).
 - [x] Renovated HUD OSD into a rounded "glass" card (accent top-line + dot, coloured status pill, aligned `LABEL value` rows) with hotkey hint.
 - [x] Split the transient mode/resolution notification out of the diagnostic card into a small rounded bottom-centre toast with its own fade.
 - [x] Replaced the 8x8 SDL debug font with a modern antialiased TTF (vendored `stb_truetype`; auto-detects Inter / Noto Sans / Fira Sans, override via `CV710_FONT` or `assets/fonts/ui.ttf`). HUD/toast now render at native resolution and are ~60% smaller.
 - [x] AVX2-accelerated YUY2→RGBA conversion (`_mm256_*`, runtime dispatch, bit-exact vs scalar incl. CV-09).
 - [x] Fixed a false-positive dropped frame once per 255-frame cycle: the FPGA C0 sequence counter wraps `0xFF`→`0x01` and never emits `0x00`; the parser now treats that wrap as continuous (CV-22).
-- [x] Clean CMake build system with portable asset discovery and zero hardcoded paths.
+- [x] Clean CMake build system with portable asset discovery (CWD and executable-relative paths first, with standard Linux install/font fallbacks).

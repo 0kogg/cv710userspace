@@ -99,11 +99,11 @@ uint8_t expectedChecksum = (b0 + b1 + b2 + b3 - 0x3F) & 0xFF;
 bool isTrailerValid = (expectedChecksum == b4) && (b0 == c0_seq);
 ```
 
-### Active Video Frame Validation and Padding
+### Active Video Frame Validation
 - Standard 1080p active frame: Exactly `1,036,800` uint32 words (`1920 x 1080 / 2`).
-- During HDMI sync locking (`b2 == 0x14`), the line count may be partial (e.g. 1064 lines / 1,021,440 words).
-- To guarantee constant display buffer dimensions and prevent downstream shader/texture under-runs, frames with `frameWords >= MINIMUM_VIDEO_FRAME_WORDS` that are shorter than `1,036,800` words are padded with `0x80108010` (legal YUY2 studio black: Y=16, U=128, Y=16, V=128).
-- Frames below `MINIMUM_VIDEO_FRAME_WORDS` are dropped.
+- During HDMI sync locking (`b2 & 0x10`, e.g. `0x14`), the frame is partial/adjusting and is dropped so the parser can resynchronize on the next `C0`.
+- C1 trailers with fewer than `40,000` accumulated words fail trailer validation and are dropped.
+- Frames (and interlaced fields) whose word count does not match the locked mode's exact target word count (`mode.targetWords` / `strideWords * fieldLines`) are dropped rather than padded, because a single lost or duplicated word shifts every following scanline.
 
 ---
 
@@ -136,9 +136,9 @@ When an HDMI cable is disconnected, or the resolution or refresh rate switches:
 
 The userspace driver solves this by implementing an automatic audio muting watchdog:
 - Audio is muted whenever video lock is lost or when no valid frame has arrived for > 250 ms.
-- On sequence gaps (`b0 != ((lastSeq + 1) & 0xFF)`), audio accumulation buffers and queues are immediately flushed.
+- On sequence gaps (`b0 != nextSeq(lastSeq)`, wrapping `0xFF` → `0x01`), the in-flight audio accumulation buffer is cleared and the consecutive valid-frame count is reset to 0, gating further audio packets until at least 2 consecutive valid frames arrive cleanly; flushing the SDL playback stream (`clearAudio()`) is deferred to the 250 ms signal-loss watchdog (or `reassertStream()`) so single-frame drops do not cause playback pops.
 - Audio is unmuted only after at least 2 consecutive valid video frames arrive cleanly.
-- `clearAudio()` flushes pending SDL audio stream buffers upon signal loss.
+- `clearAudio()` flushes pending SDL audio stream buffers upon signal loss (> 250 ms) or manual/automatic re-sync.
 
 ---
 
@@ -182,7 +182,7 @@ The userspace driver performs co-sited linear interpolation:
 
 This restores clean, centered horizontal chroma phase with zero edge bleeding.
 
-Runtime switching is supported via the 'C' hotkey, with command-line selection via `-c COLORSPACE`.
+Runtime switching is supported via the 'C' hotkey, with command-line selection via `-c COLOR`.
 
 ---
 
@@ -230,7 +230,7 @@ Notes:
 
 The ADV7604 hardware chip contains built-in HDCP decryption circuitry. In the official driver, downstream repeater authentication is negotiated over control EP `0x01`.
 
-Because the userspace bootstrap sequence initializes the ADV7604 for raw digitization without initiating downstream authentication handshakes, the ADV7604 outputs the digitized pixel stream directly to the Cypress FX3 FIFO. Sources that typically enforce HDCP stream freely over USB bulk EP `0x83`. This behavior is verified functional and intended.
+Because the userspace bootstrap sequence initializes the ADV7604 for raw digitization without implementing HDCP authentication, key material, or downstream repeater handshakes, whatever a connected source outputs depends on the source and hardware rather than this code. Unencrypted HDMI only; no HDCP circumvention or encryption-status polling is implemented.
 
 **Status readout — documented, not implemented (CV-28).** The receiver does expose an encryption-status read (`CRXADV7604::ADIAPI_RxHdmiIsContentEncrypted` → `HAL_RxEncrypted`, which reads a status byte from the ADV7604 **HDCP map**, 7-bit I2C `0x3A` / vendor 8-bit `0x74`), but polling it or showing an HDCP OSD notice remains intentionally out of scope (`TODO.md`, `ISSUES.md` §6). Not interrogating HDCP is precisely why the sources stream.
 

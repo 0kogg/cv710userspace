@@ -118,7 +118,7 @@ Analyzing raw USB bus traffic recorded from live CV710 hardware (`host_u3cold.pc
 - **Fix**:
   - Removed premature mid-slice emissions. Video is accumulated continuously between C0 and C1.
   - Slices are clamped to `CV710_1080P_FRAME_WORDS` without setting `_inVideo = false`.
-  - When C1 arrives, if `frameWords >= MINIMUM_VIDEO_FRAME_WORDS` (200,000 words), any missing lines are padded with legal YUY2 studio black (`0x80108010`). The exact 1,036,800-word buffer is emitted to the display.
+  - When C1 arrives, if `frameWords >= MINIMUM_VIDEO_FRAME_WORDS` (200,000 words), any missing lines were originally padded with legal YUY2 studio black (`0x80108010`). (Note: superseded later by CV-23 in `lgxdevice.cpp`: frames with `b2 & 0x10` or whose word count differs from the locked mode target are now dropped rather than padded to avoid skewed scanlines, and `genuineC1` checks `>= 40,000` words while `MINIMUM_VIDEO_FRAME_WORDS` is `80,000`.)
   - Video streams smoothly at 60 fps without false timeouts.
 
 ### Issue 2: "Lines Aren't Aligned / Left to Right Shearing"

@@ -30,8 +30,8 @@ Credit: This work builds upon the pioneering research and userspace driver found
   with no per-mode table entry (1600x900, 1366x768, 1280x1024, ...). The
   word-count table is only the fallback for the window before the first
   status read, or when the measurement disagrees with what the FPGA sends.
-- A live mode change re-negotiates the output: `V4L2_EVENT_SOURCE_CHANGE` plus
-  `S_FMT` for the loopback sink, texture and DAR refresh for the SDL window.
+- A live mode change re-negotiates the output: `VIDIOC_S_FMT` renegotiation for
+  the loopback sink, texture and DAR refresh for the SDL window.
 - Open (bench only): exact word counts for 720p / 576p / 480p under locked
   STDI timing (`TODO.md`, "Frame Size Calibration for Sub-1080p").
 
@@ -91,7 +91,7 @@ Credit: This work builds upon the pioneering research and userspace driver found
   - Mode 4: UYVY Swap (Fixes inverted chroma on devices outputting UYVY)
   - Mode 5: Direct YUY2 (Raw hardware GPU shader pass-through)
 - Runtime interactive switching via 'C' key with on-screen display (OSD) notification.
-- Command-line option `-c COLORSPACE` (`bt709`, `bt709full`, `bt601`, `bt601full`, `uyvy`, `yuy2`).
+- Command-line option `-c COLOR` (`bt709`, `bt709full`, `bt601`, `bt601full`, `uyvy`, `yuy2`).
 
 ---
 
@@ -111,10 +111,10 @@ Credit: This work builds upon the pioneering research and userspace driver found
 ### Resolution
 - Added a hardware watchdog and video sync lock gate in `lgxdevice.cpp`:
   - Audio is muted whenever video lock is lost or when no valid frame has arrived for > 250 ms.
-  - On sequence gaps (`b0 != ((lastSeq + 1) & 0xFF)`), audio buffers and queues are immediately flushed.
+  - On sequence gaps (`b0 != nextFrameSeq(lastSeq)`, wrapping `0xFF` → `0x01`), the in-flight audio accumulation buffer is cleared and `_consecutiveValidFrames` is reset to 0, gating further audio packets until at least 2 consecutive valid frames arrive cleanly; flushing the SDL playback stream (`clearAudio()`) is deferred to the 250 ms signal-loss watchdog (or `reassertStream()`) to avoid audible pops on single-frame drops.
   - Audio is only unmuted after at least 2 consecutive valid frames arrive cleanly.
   - Audio packet byte lengths are validated dynamically (512 to 8192 bytes) and passed with exact byte count to `SDL_PutAudioStreamData`.
-  - Added `clearAudio()` to flush pending SDL audio buffers upon signal loss.
+  - Added `clearAudio()` to flush pending SDL audio buffers upon signal loss (> 250 ms) or manual/automatic re-sync.
 
 ---
 
@@ -131,12 +131,11 @@ Credit: This work builds upon the pioneering research and userspace driver found
 ## 6. HDCP Behavior
 
 ### Observation
-- HDMI sources that typically refuse to capture due to HDCP handshakes (streaming boxes, consoles with HDCP enabled) stream freely on this userspace driver.
+- The userspace driver does not implement HDCP authentication, key material, or repeater handshakes.
 
 ### Explanation
-- The userspace bootstrap sequence for the ADV7604 HDMI receiver does not initiate downstream HDCP authentication or repeater negotiation over USB EP 0x01.
-- The ADV7604 hardware digitizes the incoming HDMI stream and sends raw frames to the FX3 bulk endpoint.
-- This behavior is intended and verified functional.
+- The bootstrap sequence initializes the ADV7604 HDMI receiver for raw digitization without initiating downstream HDCP authentication or repeater negotiation over USB EP `0x01`.
+- Whatever a connected source outputs depends on the source and hardware rather than this code.
 
 ### Status
 - **Intentionally out of scope.** No HDCP interrogation, no register polling for encryption status, and no HDCP OSD notice is to be implemented. Unencrypted HDMI only.

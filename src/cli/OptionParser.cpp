@@ -30,8 +30,8 @@ lgx2::VideoScale app::OptionParser::scale() {
 bool app::OptionParser::process(int argc, char **argv) {
     for(;;)
     {
-        // CV-15/fast-start: long aliases so the trimmed bootstrap can be
-        // selected explicitly. Default is the full capture.
+        // CV-15/fast-start: trimmed bootstrap is the default (_fastBootstrap = true);
+        // --full-bootstrap (-B) selects the complete capture replay.
         static struct option longOptions[] = {
             {"fast-start",         no_argument,       0, 'b'},
             {"full-bootstrap",     no_argument,       0, 'B'},

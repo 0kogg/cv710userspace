@@ -49,19 +49,20 @@ routines only corrupts the HDMI contrast and brightness levels.
 * CMake 3.18+
 * libusb 1.0
 * SDL3
+* libao (currently required by `liblgx-linux` at configure/link time)
 * V4L2Loopback (optional, for the virtual webcam output)
 
 ## Building
 
 ```bash
 # Ubuntu / Debian (24.04+)
-sudo apt install cmake g++ libusb-1.0-0-dev libsdl3-dev v4l2loopback-dkms v4l2loopback-utils
+sudo apt install cmake g++ libusb-1.0-0-dev libsdl3-dev libao-dev v4l2loopback-dkms v4l2loopback-utils
 
 # Arch Linux
-sudo pacman -S cmake gcc libusb sdl3 v4l2loopback-dkms v4l2loopback-utils
+sudo pacman -S cmake gcc libusb sdl3 libao v4l2loopback-dkms v4l2loopback-utils
 
 # Fedora
-sudo dnf install cmake gcc-c++ libusb1-devel SDL3-devel v4l2loopback
+sudo dnf install cmake gcc-c++ libusb1-devel SDL3-devel libao-devel v4l2loopback
 ```
 
 ```bash
@@ -95,9 +96,10 @@ sudo udevadm trigger
 ```
 
 The application initialises the hardware and streams 1080p60 uncompressed
-video and audio to the SDL3 preview window. The console is quiet by default:
-it prints event-driven lines only (resolution changes, lock status, drops,
-errors). Add `-v` or `-V` for the throttled per-transfer and per-frame chatter.
+video and audio to the SDL3 preview window. By default it prints startup
+diagnostics, periodic USB queue stats, and event-driven lines (resolution
+changes, lock status, drops, errors). Add `-v` or `-V` for per-transfer and
+per-frame debug chatter and timing summaries.
 
 Keys:
 

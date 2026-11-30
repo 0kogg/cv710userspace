@@ -143,13 +143,18 @@ namespace libusb {
         mutable std::mutex _errorMutex;
         std::string _errorMessage;
 
-        // CV-03: control worker state. _controlMutex serialises every EP1
-        // control transaction (held only inside the sendI2c*/sendResetStreamDma
-        // leaf functions, so no nesting occurs); _signalMutex only guards the
-        // cached status snapshot and is held briefly so the render thread never
+        // CV-03: control worker state. _statusQueryMutex serialises the entire
+        // queryVideoSignalStatus() entry point (control worker + P hotkey) so
+        // status state, logging fields, and CVX8897 keys/uploads never race.
+        // Lock order: _statusQueryMutex -> _controlMutex or _signalMutex (never
+        // nested between _controlMutex and _signalMutex).
+        // _controlMutex serialises every EP1 control transaction (held only inside
+        // the sendI2c*/sendResetStreamDma leaf functions); _signalMutex only guards
+        // the cached status snapshot and is held briefly so the render thread never
         // blocks behind a slow I2C transaction.
         std::thread _controlThread;
         std::atomic<bool> _controlStop{false};
+        std::mutex _statusQueryMutex;
         std::mutex _controlMutex;
         mutable std::mutex _signalMutex;
 

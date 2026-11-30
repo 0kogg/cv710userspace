@@ -115,7 +115,9 @@ namespace libusb {
                 }
             }
 
-            libusb_free_device_list(list, (int) count);
+            if (count >= 0 && list != nullptr) {
+                libusb_free_device_list(list, 1);
+            }
         }
         _frameBuffer = new uint8_t[LGX_DATA_FRAME_LEN * PIPELINE_DEPTH];
 
@@ -333,6 +335,7 @@ namespace libusb {
     }
 
     void UsbStream::queryVideoSignalStatus() {
+        std::lock_guard<std::mutex> statusLock(_statusQueryMutex);
         if (!_dev) return;
 
         // ------------------------------------------------------------------
@@ -477,7 +480,13 @@ namespace libusb {
         // hdmi_audio_infoframe_unpack: payload byte 1 bits 4:2 = sample rate.
         // If the infoframe is absent or unreadable we keep the last known-good
         // rate rather than inventing one.
-        uint32_t audRate = _lastSignalInfo.audioSampleRate;
+        uint32_t audRate = 48000;
+        float fps = 60.0f;
+        {
+            std::lock_guard<std::mutex> lock(_signalMutex);
+            audRate = _lastSignalInfo.audioSampleRate;
+            fps = _lastSignalInfo.measuredFps;
+        }
         switch (audRate) {
             case 32000: case 44100: case 48000: case 88200:
             case 96000: case 176400: case 192000: break;
@@ -516,7 +525,6 @@ namespace libusb {
         // Refresh rate from the measured pixel clock and total timings, snapped
         // to the nearest CEA/standard rate. This correctly distinguishes e.g.
         // 720p50 from 720p60 (same pixel clock, different H total).
-        float fps = _lastSignalInfo.measuredFps;
         if (haveTimings && activeWidth > 0 && activeHeight > 0) {
             auto rd16 = [&](int off, unsigned mask) -> unsigned {
                 return ((static_cast<unsigned>(porches[off]) << 8) | porches[off + 1]) & mask;
@@ -1229,13 +1237,26 @@ namespace libusb {
         // CV-07: called only from queueFrameRead() on the main thread, before
         // _readThread exists - the transfer vector is never mutated from a
         // completion callback.
+        std::vector<libusb_transfer *> allocated;
+        allocated.reserve(PIPELINE_DEPTH);
         for (int s = 0; s < PIPELINE_DEPTH; s++) {
             libusb_transfer *transfer = libusb_alloc_transfer(0);
+            if (!transfer) {
+                for (libusb_transfer *t : allocated) {
+                    libusb_free_transfer(t);
+                }
+                fprintf(stderr, "[USB] libusb_alloc_transfer failed at slot %d/%d\n", s, PIPELINE_DEPTH);
+                throw std::runtime_error("Failed to allocate USB bulk transfer");
+            }
             libusb_fill_bulk_transfer(transfer, _dev, LIBUSB_ENDPOINT_IN | 0x03,
                                       _frameBuffer + (size_t)s * LGX_DATA_FRAME_LEN,
                                       LGX_DATA_FRAME_LEN,
                                       usbTransferComplete, this, 0);
-            _transfers.push_back(transfer);
+            allocated.push_back(transfer);
+        }
+
+        _transfers = std::move(allocated);
+        for (libusb_transfer *transfer : _transfers) {
             submitTransfer(transfer);
         }
     }

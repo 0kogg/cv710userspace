@@ -1,15 +1,20 @@
 #include "FakeUsbStream.h"
 
-FILE *dump = nullptr;
-uint8_t *frameData;
+#include <algorithm>
 
-FakeUsbStream::FakeUsbStream() {
-    dump = fopen("dump.bin", "r");
-    frameData = new uint8_t[0x1FC000];
+FakeUsbStream::FakeUsbStream() : _frameData(CHUNK_BYTES, 0) {
+    _dump = fopen("dump.bin", "rb");
+    if (!_dump) {
+        fprintf(stderr, "[FakeUsbStream] Failed to open 'dump.bin'\n");
+    }
+}
+
+FakeUsbStream::~FakeUsbStream() {
+    shutdownStream();
 }
 
 bool FakeUsbStream::deviceAvailable(lgx2::DeviceType) {
-    return true;
+    return _dump != nullptr;
 }
 
 void FakeUsbStream::streamSetupCommands(lgx2::DeviceType) {
@@ -21,21 +26,32 @@ void FakeUsbStream::queueFrameRead(std::function<void(uint8_t *, uint32_t)> *onD
 }
 
 void FakeUsbStream::update() {
-    if (dump) {
-        if (fread(frameData, 1, 0x1FC000, dump) != 0x1FC000) {
-            rewind(dump);
-        }
+    if (!_dump || _frameData.empty()) {
+        return;
     }
-    if (_onFrameDataCallback) {
-        (*_onFrameDataCallback)(frameData, 0x1FC000);
+
+    size_t bytesRead = fread(_frameData.data(), 1, _frameData.size(), _dump);
+    if (bytesRead == 0 && feof(_dump)) {
+        rewind(_dump);
+        bytesRead = fread(_frameData.data(), 1, _frameData.size(), _dump);
+    } else if (bytesRead < _frameData.size() && feof(_dump)) {
+        rewind(_dump);
+    }
+
+    if (bytesRead > 0) {
+        if (bytesRead < _frameData.size()) {
+            std::fill(_frameData.begin() + static_cast<std::ptrdiff_t>(bytesRead), _frameData.end(), 0);
+        }
+        if (_onFrameDataCallback) {
+            (*_onFrameDataCallback)(_frameData.data(), static_cast<uint32_t>(bytesRead));
+        }
     }
 }
 
 void FakeUsbStream::shutdownStream() {
-    if (dump) {
-        fclose(dump);
-        dump = nullptr;
+    if (_dump) {
+        fclose(_dump);
+        _dump = nullptr;
     }
-    delete[] frameData;
-    frameData = nullptr;
+    std::vector<uint8_t>().swap(_frameData);
 }

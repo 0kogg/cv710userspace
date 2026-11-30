@@ -7,6 +7,8 @@
 namespace ao {
     class AoAudioOutput : public lgx2::AudioOutput {
     public:
+        ~AoAudioOutput() override;
+
         void initialiseAudio() override;
 
         void audioFrameAvailable(uint32_t *audio, uint32_t byteLength) override;
@@ -15,7 +17,8 @@ namespace ao {
 
         void shutdownAudio() override;
     private:
-        ao_device *_device;
+        ao_device *_device{nullptr};
+        bool _initialised{false};
     };
 }
 

@@ -5,6 +5,7 @@
 #include "SdlTextRenderer.h"
 #include <SDL3/SDL.h>
 #include <chrono>
+#include <memory>
 #include <string>
 
 namespace sdl {
@@ -119,6 +120,9 @@ namespace sdl {
         std::string _toastText{};
 
         lgx2::DisplayMetrics _metrics{};
+
+        struct RowWorkerPool;
+        std::unique_ptr<RowWorkerPool> _rowWorkerPool;
     };
 }
 

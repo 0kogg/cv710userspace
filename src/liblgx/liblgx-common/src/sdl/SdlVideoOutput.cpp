@@ -10,6 +10,10 @@
 #include <vector>
 #include <string>
 #include <algorithm>
+#include <condition_variable>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <thread>
 
 #if defined(__x86_64__) || defined(__i386__)
@@ -169,6 +173,95 @@ namespace sdl {
         }
         return AspectMode::Stretch;
     }
+
+    struct SdlVideoOutput::RowWorkerPool {
+        explicit RowWorkerPool(int numWorkers) : _numWorkers(numWorkers) {
+            _workers.reserve(static_cast<size_t>(numWorkers));
+            for (int i = 0; i < numWorkers; ++i) {
+                _workers.emplace_back([this, i]() { workerLoop(i); });
+            }
+        }
+
+        ~RowWorkerPool() {
+            {
+                std::lock_guard<std::mutex> lock(_mutex);
+                _stop = true;
+                ++_generation;
+            }
+            _cv.notify_all();
+            for (auto &w : _workers) {
+                if (w.joinable()) {
+                    w.join();
+                }
+            }
+        }
+
+        void run(int dstHeight, const std::function<void(int, int)> &fn) {
+            const int totalThreads = _numWorkers + 1;
+            const int rowsPerThread = dstHeight / totalThreads;
+            {
+                std::lock_guard<std::mutex> lock(_mutex);
+                _fn = &fn;
+                _dstHeight = dstHeight;
+                _rowsPerThread = rowsPerThread;
+                _remaining = _numWorkers;
+                ++_generation;
+            }
+            _cv.notify_all();
+
+            fn(0, rowsPerThread);
+
+            std::unique_lock<std::mutex> lock(_mutex);
+            _doneCv.wait(lock, [this]() { return _remaining == 0; });
+            _fn = nullptr;
+        }
+
+    private:
+        void workerLoop(int workerIdx) {
+            uint64_t seenGen = 0;
+            for (;;) {
+                const std::function<void(int, int)> *fn = nullptr;
+                int yStart = 0;
+                int yEnd = 0;
+                {
+                    std::unique_lock<std::mutex> lock(_mutex);
+                    _cv.wait(lock, [this, seenGen]() {
+                        return _stop || _generation != seenGen;
+                    });
+                    if (_stop) return;
+                    seenGen = _generation;
+                    fn = _fn;
+                    const int t = workerIdx + 1;
+                    const int totalThreads = _numWorkers + 1;
+                    yStart = t * _rowsPerThread;
+                    yEnd = (t == totalThreads - 1) ? _dstHeight : (t + 1) * _rowsPerThread;
+                }
+
+                if (fn) {
+                    (*fn)(yStart, yEnd);
+                }
+
+                {
+                    std::lock_guard<std::mutex> lock(_mutex);
+                    if (--_remaining == 0) {
+                        _doneCv.notify_one();
+                    }
+                }
+            }
+        }
+
+        int _numWorkers{0};
+        std::vector<std::thread> _workers;
+        std::mutex _mutex;
+        std::condition_variable _cv;
+        std::condition_variable _doneCv;
+        uint64_t _generation{0};
+        bool _stop{false};
+        const std::function<void(int, int)> *_fn{nullptr};
+        int _dstHeight{0};
+        int _rowsPerThread{0};
+        int _remaining{0};
+    };
 
     SdlVideoOutput::SdlVideoOutput() {
         if (!SDL_Init(SDL_INIT_VIDEO)) {
@@ -592,6 +685,31 @@ namespace sdl {
             return true;
         }
 #endif
+
+        // CV-21: one-shot bit-exact self-check of the SIMD row converter on the
+        // first SIMD-capable frame. C++17 thread-safe static initialization
+        // avoids races across threads/instances; a mismatch disables SIMD for
+        // the session rather than risking silently wrong colours (also guards
+        // the ARM64 NEON path, which cannot be validated on x86 build hosts).
+        // Guarded by simdCapable so the check only ever calls a SIMD function
+        // the CPU can actually run (x86: AVX2 absent => never call target("avx2")).
+        bool simdSelfCheckVerified() {
+#if defined(CV710_HAVE_X86_SIMD) || defined(CV710_HAVE_ARM_SIMD)
+            static const bool verified = []() {
+                const bool ok = simdSelfCheckPass();
+                if (ok) {
+                    printf("[Video] SIMD YUY2->RGBA row converter self-check passed (bit-exact vs scalar)\n");
+                } else {
+                    fprintf(stderr, "[Video] SIMD YUY2->RGBA row converter self-check FAILED - using scalar path\n");
+                }
+                fflush(stdout);
+                return ok;
+            }();
+            return verified;
+#else
+            return false;
+#endif
+        }
     }
 
     void SdlVideoOutput::convertYuy2ToRgba(const uint32_t *src, uint32_t *dst, int srcWidth, int dstWidth, int dstHeight, int step) {
@@ -649,29 +767,9 @@ namespace sdl {
         const bool simdCapable = false;
 #endif
 
-        // CV-21: one-shot bit-exact self-check of the SIMD row converter on the
-        // first SIMD-capable frame. A mismatch disables SIMD for the session
-        // rather than risking silently wrong colours (also guards the ARM64
-        // NEON path, which cannot be validated on x86 build hosts). Guarded by
-        // simdCapable so the check only ever calls a SIMD function the CPU can
-        // actually run (x86: AVX2 absent => never call the target("avx2") fn).
-        static bool simdChecked = false;
-        static bool simdVerified = false;
-        if (!simdChecked && simdCapable) {
-            simdChecked = true;
-#if defined(CV710_HAVE_X86_SIMD) || defined(CV710_HAVE_ARM_SIMD)
-            simdVerified = simdSelfCheckPass();
-            if (simdVerified) {
-                printf("[Video] SIMD YUY2->RGBA row converter self-check passed (bit-exact vs scalar)\n");
-            } else {
-                fprintf(stderr, "[Video] SIMD YUY2->RGBA row converter self-check FAILED - using scalar path\n");
-            }
-            fflush(stdout);
-#endif
-        }
-        const bool useSimdRows = simdCapable && simdVerified;
+        const bool useSimdRows = simdCapable && simdSelfCheckVerified();
 
-        auto processRows = [&](int y_start, int y_end) {
+        std::function<void(int, int)> processRows = [&](int y_start, int y_end) {
             for (int y = y_start; y < y_end; y++) {
                 const uint32_t *srcRow = src + (y * step) * srcStrideWords;
                 uint32_t *dstRow = dst + y * dstWidth;
@@ -752,18 +850,10 @@ namespace sdl {
 
         const int numThreads = std::clamp(static_cast<int>(std::thread::hardware_concurrency()), 1, 8);
         if (numThreads > 1 && dstHeight >= numThreads * 4) {
-            std::vector<std::thread> workers;
-            workers.reserve(numThreads - 1);
-            int rowsPerThread = dstHeight / numThreads;
-            for (int t = 1; t < numThreads; t++) {
-                int y_start = t * rowsPerThread;
-                int y_end = (t == numThreads - 1) ? dstHeight : (t + 1) * rowsPerThread;
-                workers.emplace_back(processRows, y_start, y_end);
+            if (!_rowWorkerPool) {
+                _rowWorkerPool = std::make_unique<RowWorkerPool>(numThreads - 1);
             }
-            processRows(0, rowsPerThread);
-            for (auto &w : workers) {
-                w.join();
-            }
+            _rowWorkerPool->run(dstHeight, processRows);
         } else {
             processRows(0, dstHeight);
         }
@@ -1523,6 +1613,8 @@ namespace sdl {
     }
 
     void SdlVideoOutput::shutdownVideo() {
+        _rowWorkerPool.reset();
+
         delete[] _rgbaBuffer;
         _rgbaBuffer = nullptr;
 
