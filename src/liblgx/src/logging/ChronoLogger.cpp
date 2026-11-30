@@ -1,21 +1,22 @@
 #include "ChronoLogger.h"
 
-#include <chrono>
-#include <iostream>
 #include <algorithm>
+#include <chrono>
+#include <cstdint>
 #include <fstream>
+#include <iostream>
 
 ChronoLogger::ChronoLogger(bool summaryOnly) : _logfile{"cv710userspace.log", std::ios::app}, _summaryOnly{summaryOnly} {
-    _appStart = std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count();
+    _appStart = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
 
     _logfile << "\n\nApp started at - " << _appStart << std::endl;
 }
 
 void ChronoLogger::logTimeStart(const std::string &name) {
-    long nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(
+    int64_t nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
-    _starts[name] = nanos;
+    _starts[name] = static_cast<uint64_t>(nanos);
 
     if (_counts.find(name) == _counts.end()) {
         _counts[name] = 0;
@@ -27,11 +28,15 @@ void ChronoLogger::logTimeStart(const std::string &name) {
 }
 
 void ChronoLogger::logTimeEnd(const std::string &name, const std::string &message) {
-    long start = _starts[name];
-    long nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(
+    auto it = _starts.find(name);
+    if (it == _starts.end()) {
+        return;
+    }
+    int64_t start = static_cast<int64_t>(it->second);
+    int64_t nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
 
-    _times[name] = _times[name] + (nanos - start);
+    _times[name] = _times[name] + static_cast<uint64_t>(std::max<int64_t>(0, nanos - start));
 
     if (_counts[name] == 10) {
         _counts[name] = 0;
@@ -44,9 +49,10 @@ void ChronoLogger::logTimeEnd(const std::string &name, const std::string &messag
 }
 
 void ChronoLogger::summarise() {
-    long endTime = std::chrono::duration_cast<std::chrono::nanoseconds>(
+    int64_t endTime = std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
-    uint64_t durationNanos = endTime - _appStart;
+    uint64_t endU64 = static_cast<uint64_t>(std::max<int64_t>(0, endTime));
+    uint64_t durationNanos = (endU64 >= _appStart) ? (endU64 - _appStart) : 0;
     double durationSeconds = durationNanos / 1000000000.0;
 
     _logfile << std::endl << "Summary (Include this in bug reports)" << std::endl;

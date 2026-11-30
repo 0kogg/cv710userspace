@@ -70,8 +70,17 @@ bool v4l::V4LFrameOutput::negotiateFormat(uint32_t width, uint32_t height) {
     return true;
 }
 
+void v4l::V4LFrameOutput::updateMetrics(const lgx2::DisplayMetrics &metrics) {
+    const auto &sig = metrics.signalInfo;
+    _signalAllowed = !sig.valid || (sig.locked && !sig.outOfRange);
+    if (!_signalAllowed) {
+        _newFrame = false;
+    }
+}
+
 void v4l::V4LFrameOutput::videoFrameAvailable(uint32_t *image, uint32_t width, uint32_t height) {
-    if (!image || !_frameBuffer || width == 0 || height == 0) return;
+    if (!image || !_frameBuffer || width < 2 || (width & 1u) != 0 || height == 0) return;
+    if (!_signalAllowed) return;
 
     if (width != _width || height != _height) {
         if (!negotiateFormat(width, height)) {

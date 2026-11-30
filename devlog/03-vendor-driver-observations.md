@@ -135,7 +135,7 @@ ReadRegister / SetAllOutputMode / SetMode / SetParam`. This is where the
 official app's "Video Input Frame Rate [30p]/[25p]" options come from: it
 halves the frame rate in hardware rather than dropping frames in software.
 
-**Status in this project: tables extracted, runtime switch not yet wired.**
+**Status in this project: tables extracted and runtime switch wired (CV-28).**
 We capture at the source's native rate and let the host drop/convert. The
 actual register byte sequences were recovered from `libC877Driver.dylib` and
 cross-checked byte-for-byte against `avmu3_x64.sys`; they now live in
@@ -180,6 +180,6 @@ drivers must serialise the command+response pair.
   (`cvx8897_tables.json`, `extract_cvx8897.py`, `xcheck_cvx8897_win.py`,
   `gen_cvx8897_header.py`).
 
-The CVX8897 converter tables are extracted (§5, devlog 04) but the runtime
-switch is not yet wired; the HDCP/content-protection overlays (§2) remain open.
-Both are tracked as such rather than half-implemented.
+The CVX8897 converter tables are extracted (§5, devlog 04) and the runtime
+switch is wired via `--convert`; the HDCP/content-protection overlays (§2)
+remain intentionally out of scope.

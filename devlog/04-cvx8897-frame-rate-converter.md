@@ -113,9 +113,10 @@ input to a table (`1920x1080` 60→30 / 50→25, `1280x720` 60→30 incl. a dedi
 RGB table / 50→25, plus the 1680×1050 / 1440×900 / 1360×768 / 1280×1024 /
 1280×800 / 1280×768 / 1024×768 / 800×600 60→30 modes; `1366x768` is served by the
 `1360x768` table), and `cvx8897::apply()` issues the 251 writes through
-`UsbStream::sendI2cWrite(0x18, …)`. It is applied **once**, on the first status
-snapshot that has the input locked (explicit mode names skip the lock check).
-Bench-verified in CV-28f; the kernel V4L2 driver can follow.
+`UsbStream::sendI2cWrite(0x18, …)`. It is applied on a locked status snapshot
+and re-programmed when the detected input changes (the `reset` recovery mode is
+the only mode that does not require a lock). Bench-verified in CV-28f; the
+kernel V4L2 driver can follow.
 
 * **Apply at setup, not mid-stream.** The vendor selects a mode once; there is
   no evidence that rewriting the tables while frames are flowing is safe, so the

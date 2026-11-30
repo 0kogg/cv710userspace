@@ -18,7 +18,7 @@ namespace utils {
         _audioFrame = nullptr;
     }
 
-    void FrameBuilder::buildVideo(uint8_t *block, uint32_t len) {
+    void FrameBuilder::buildVideo(const uint8_t *block, uint32_t len) {
         if (!block || len == 0 || _videoOffset >= MAX_VIDEO_WORDS) return;
         uint32_t space = MAX_VIDEO_WORDS - _videoOffset;
         uint32_t blocksCopied = min(len, space);
@@ -27,7 +27,7 @@ namespace utils {
         _videoOffset += blocksCopied;
     }
 
-    void FrameBuilder::buildAudio(uint8_t *block, uint32_t len) {
+    void FrameBuilder::buildAudio(const uint8_t *block, uint32_t len) {
         if (!block || len == 0 || _audioOffset >= MAX_AUDIO_WORDS) return;
         uint32_t blocksUntilCompleteFrame = MAX_AUDIO_WORDS - _audioOffset;
         uint32_t blocksCopied = min(len, blocksUntilCompleteFrame);

@@ -156,8 +156,8 @@ Then add a Video Capture Device (V4L2) in OBS and select `CV710
 
 ## Audio routing
 
-V4L2 carries video only, so the captured 48 kHz stereo audio is played through
-SDL's default playback device. There are three ways to keep it off your desktop
+V4L2 carries video only, so the captured stereo audio (at the source's HDMI
+rate, 32–192 kHz) is played through SDL's default playback device. There are three ways to keep it off your desktop
 speakers:
 
 1. **`-g`**: disable audio entirely. Nothing plays, and there is no audio to

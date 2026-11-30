@@ -61,7 +61,7 @@
 - [x] Removed the main-loop busy-spin: the main thread now blocks on a condition variable in `UsbStream::update()` and is woken by the USB completion callback, instead of pegging a full CPU core (CV-17).
 - [x] Removed the startup "blue flash": the standby screen is held until the receiver reports a valid, locked signal with known geometry for a short settle period, then the first frame cross-fades in (CV-18/18b).
 - [x] Resolved audio stuttering and pops by eliminating destructive playback buffer clears on video frame drops.
-- [x] Eliminated 720p false-classification oscillation loop and texture allocation crash by applying narrow tolerance bands and 5-frame hysteresis.
+- [x] Eliminated 720p false-classification oscillation loop and texture allocation crash by applying narrow tolerance bands and 4-frame hysteresis.
 - [x] Bounded USB queue depth to 32 transfers (`MAX_QUEUE_DEPTH = 32`, drop-oldest overload policy) and pipeline depth to 7 (`PIPELINE_DEPTH = 7`).
 - [x] Renovated HUD OSD into a rounded "glass" card (accent top-line + dot, coloured status pill, aligned `LABEL value` rows) with hotkey hint.
 - [x] Split the transient mode/resolution notification out of the diagnostic card into a small rounded bottom-centre toast with its own fade.

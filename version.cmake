@@ -1,6 +1,7 @@
 
 ## Lovingly borrowed from https://www.mattkeeter.com/blog/2018-01-06-versioning/
-execute_process(COMMAND git log --pretty=format:'%h' -n 1
+execute_process(COMMAND git log --pretty=format:%h -n 1
+        WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}"
         OUTPUT_VARIABLE GIT_REV
         ERROR_QUIET)
 
@@ -14,19 +15,28 @@ if ("${GIT_REV}" STREQUAL "")
     set(GIT_BRANCH "N/A")
 else()
     execute_process(
-            COMMAND bash -c "git diff --quiet --exit-code || echo +"
-            OUTPUT_VARIABLE GIT_DIFF)
+            COMMAND git diff --quiet --exit-code
+            WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}"
+            RESULT_VARIABLE GIT_DIFF_RC
+            ERROR_QUIET)
+    if (NOT GIT_DIFF_RC EQUAL 0)
+        set(GIT_DIFF "+")
+    else()
+        set(GIT_DIFF "")
+    endif()
     execute_process(
             COMMAND git describe --exact-match --tags
+            WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}"
             OUTPUT_VARIABLE GIT_TAG ERROR_QUIET)
     execute_process(
             COMMAND git rev-parse --abbrev-ref HEAD
-            OUTPUT_VARIABLE GIT_BRANCH)
+            WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}"
+            OUTPUT_VARIABLE GIT_BRANCH
+            ERROR_QUIET)
 
     string(STRIP "${GIT_REV}" GIT_REV)
     # %h is already abbreviated to 7 characters.  The old SUBSTRING(1 7)
     # dropped the first hex digit and produced a 6-character revision.
-    string(STRIP "${GIT_DIFF}" GIT_DIFF)
     string(STRIP "${GIT_TAG}" GIT_TAG)
     string(STRIP "${GIT_BRANCH}" GIT_BRANCH)
 endif()

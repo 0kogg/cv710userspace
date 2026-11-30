@@ -26,7 +26,7 @@ The Cypress FX3 (CYUSB3014) USB 3.0 controller includes built-in hardware suppor
 
 ### 2. Audio Multiplexed Directly Inside the Video Data Stream
 Most capture devices stream audio over a dedicated USB Isochronous or Bulk Audio endpoint (`0x84` or standard USB Audio Class). The CV710 multiplexes 48 kHz 16-bit stereo PCM audio directly into the video bulk stream on Endpoint 3:
-- The Cypress FX3 DMA controller pauses pixel transmission, injects an audio packet prefixed by `0xA0000000` (followed by a length word and PCM samples), and then resumes video transmission.
+- The Cypress FX3 DMA controller pauses pixel transmission, injects an audio packet prefixed by `0x58FFFF00` (followed by a length word and PCM samples), and then resumes video transmission.
 - Software must strip these audio packets out of the stream on the fly. Any failure to parse these headers instantly corrupts the video frame with visual noise.
 
 ### 3. The 350-Step Hexadecimal Bootstrap "Dance"
@@ -36,7 +36,7 @@ On power-up, the FX3 ARM9 core does not autonomously configure the Analog Device
 The CV710 has no dedicated physical EDID EEPROM on its HDMI input port. If an HDMI source is connected while the capture driver is closed, the source detects nothing. Only when the host driver writes a 256-byte EDID payload into the ADV7604 internal RAM map (`0x6C`) does the source console or PC recognize an "AVerMedia HD Capture" monitor.
 
 ### 5. The False 720p Classification Hazard
-A standard 1080p frame consists of `1,036,800` 32-bit words, while 720p consists of `460,800` words. When host CPU scheduling or USB bus congestion causes a bulk transfer to drop, the Cypress FX3 does not discard the runt frame: it simply streams whatever is in the GPIF II FIFO until the next `C0` sync marker. An interrupted 1080p frame produces roughly 450,000 to 600,000 words. Because this matched naive 720p size thresholds, earlier driver logic falsely classified interrupted 1080p frames as 720p, triggering rapid texture reallocation, thread starvation, and crash loops. Confining detection to strict tolerance bands and adding 5-frame hysteresis resolved this behavior.
+A standard 1080p frame consists of `1,036,800` 32-bit words, while 720p consists of `460,800` words. When host CPU scheduling or USB bus congestion causes a bulk transfer to drop, the Cypress FX3 does not discard the runt frame: it simply streams whatever is in the GPIF II FIFO until the next `C0` sync marker. An interrupted 1080p frame produces roughly 450,000 to 600,000 words. Because this matched naive 720p size thresholds, earlier driver logic falsely classified interrupted 1080p frames as 720p, triggering rapid texture reallocation, thread starvation, and crash loops. Confining detection to strict tolerance bands and adding 4-frame hysteresis resolved this behavior.
 
 ### 6. The Audio Muting Trap
 Earlier implementations invoked `_audioOutput->clearAudio()` whenever a transport sequence gap occurred (`b0 != _lastSeq + 1`). This flushed the SDL audio playback buffer on every single dropped video frame, starving the audio playback device and creating continuous stuttering and audio popping. Removing the audio clear on dropped video packets restored smooth, uninterrupted audio playback.
@@ -71,6 +71,6 @@ While 1080p60 captures at 60.0 fps with zero queue drops, resolutions under 1080
 
 ### Action Plan for Tomorrow
 - Disassemble `CRXADV7604::CheckVideoStandard` and `ParseAVerData::updateResolution` in the vendor driver.
-- Read ADV7604 STDI registers (`0x20` map `0x88` through `0x8E`) over the Cypress FX3 I2C command to inspect line counts on 720p/480p signals.
+- Read ADV7604 STDI registers (`0x22` CP map `0xB1`/`0xB3`) over the Cypress FX3 I2C command to inspect line counts on 720p/480p signals.
 - Test dynamically updating `VID_STD` upon signal standard changes.
 - Construct a multi-resolution EDID table supporting 1080p, 720p, 576p, and 480p timings.

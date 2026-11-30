@@ -22,6 +22,15 @@ namespace lgx2 {
         inline uint8_t nextFrameSeq(uint8_t seq) {
             return seq == 0xFF ? 0x01 : static_cast<uint8_t>(seq + 1);
         }
+
+        inline bool parseValidC0Meta(uint32_t meta, uint8_t &b0, uint8_t &b2) {
+            b0 = meta & 0xFF;
+            uint8_t b1 = (meta >> 8) & 0xFF;
+            b2 = (meta >> 16) & 0xFF;
+            uint8_t b3 = (meta >> 24) & 0xFF;
+            uint8_t chk = static_cast<uint8_t>(b0 + b1 + b2 - 0x40);
+            return b1 == 0x01 && chk == b3;
+        }
     }
 
     Device::Device(Stream *stream, VideoOutput *videoOutput, AudioOutput *audioOutput, Logger *logger, ErrorSink *errorSink)
@@ -36,16 +45,16 @@ namespace lgx2 {
         return _stream->deviceAvailable(device);
     }
 
-    void Device::initialise(lgx2::DeviceType deviceType, lgx2::VideoScale videoScale) {
-        _errorSink->catchErrors([&]() {
-            if (!isDeviceAvailable(deviceType)) {
+    bool Device::initialise(lgx2::DeviceType deviceType, lgx2::VideoScale videoScale) {
+        auto runInit = [&]() {
+            if (!_stream || !isDeviceAvailable(deviceType)) {
                 throw std::runtime_error("Target device is not available to use - is it plugged in?");
             }
 
             _stream->streamSetupCommands(deviceType);
 
-            _videoOutput->initialiseVideo(videoScale);
-            _audioOutput->initialiseAudio();
+            if (_videoOutput) _videoOutput->initialiseVideo(videoScale);
+            if (_audioOutput) _audioOutput->initialiseAudio();
 
             _stream->queryVideoSignalStatus();
 
@@ -69,7 +78,12 @@ namespace lgx2 {
             }
 
             _stream->queueFrameRead(&_onFrameData);
-        });
+        };
+        if (_errorSink) {
+            return _errorSink->catchErrors(runInit);
+        }
+        runInit();
+        return true;
     }
 
     void Device::run() {
@@ -92,39 +106,65 @@ namespace lgx2 {
         if (_lastSignalCheck == std::chrono::steady_clock::time_point{} ||
             (now - _lastSignalCheck) > std::chrono::milliseconds(200)) {
             _lastSignalCheck = now;
-            VideoSignalInfo sig = _stream->getVideoSignalInfo();
-            _audioOutput->setAudioSampleRate(sig.audioSampleRate);
-            _videoOutput->updateMetrics({sig, _measuredFps, _validFrames, _droppedFrames});
+            VideoSignalInfo sig = _stream ? _stream->getVideoSignalInfo() : VideoSignalInfo{};
+            if (sig.valid && (!sig.locked || sig.outOfRange || !sig.audioLocked)) {
+                if (!_audioMuted) {
+                    _audioMuted = true;
+                    _consecutiveValidFrames = 0;
+                    if (_audioOutput) _audioOutput->clearAudio();
+                }
+            }
+            if (_audioOutput) _audioOutput->setAudioSampleRate(sig.audioSampleRate);
+            if (_videoOutput) _videoOutput->updateMetrics({sig, _measuredFps, _validFrames, _droppedFrames});
         }
 
-        _logger->logTimeStart("streamUpdate");
-        _stream->update();
-        _logger->logTimeEnd("streamUpdate", "Stream update");
+        if (_logger) _logger->logTimeStart("streamUpdate");
+        if (_stream) _stream->update();
+        if (_logger) _logger->logTimeEnd("streamUpdate", "Stream update");
 
-        _logger->logTimeStart("videoDisplay");
-        _videoOutput->display();
-        _logger->logTimeEnd("videoDisplay", "Video display update");
+        if (_logger) _logger->logTimeStart("videoDisplay");
+        if (_videoOutput) _videoOutput->display();
+        if (_logger) _logger->logTimeEnd("videoDisplay", "Video display update");
 
-        _logger->logTimeStart("audioOutput");
-        _audioOutput->render();
-        _logger->logTimeEnd("audioOutput", "Audio output render");
+        if (_logger) _logger->logTimeStart("audioOutput");
+        if (_audioOutput) _audioOutput->render();
+        if (_logger) _logger->logTimeEnd("audioOutput", "Audio output render");
     }
 
     Device::VideoMode Device::detectVideoMode(uint32_t frameWords, bool hwInterlaced) {
         // 1. Adaptive path: use the geometry the ADV7604 measured from the actual TMDS
         //    signal. Works for any resolution (1600x900, 1280x1024, 1366x768, ...)
         //    without needing a table entry. 1 word = 2 YUY2 pixels.
-        VideoSignalInfo sig = _stream->getVideoSignalInfo();
+        VideoSignalInfo sig = _stream ? _stream->getVideoSignalInfo() : VideoSignalInfo{};
 
         // The per-field word counts of the standard interlaced modes are distinct
-        // from every progressive mode: 1080i field ~518,400, 576i ~103,680,
-        // 480i ~86,400 words. Used as a tie-breaker when the scan-mode flags are
-        // unclear, and to keep a genuine field from being reclassified below.
+        // from most progressive modes: 1080i field ~518,400, 576i ~103,680,
+        // 480i ~86,400 words. Note 1280x800p (512,000) and 1360x768p (522,240)
+        // overlap the 1080i field range, so locked progressive receiver geometry
+        // is checked first before looksInterlacedWords() forces interlaced.
         auto looksInterlacedWords = [](uint32_t n) {
             return (n >= 510000 && n <= 524000) ||
                    (n >= 98000 && n <= 110000) ||
                    (n >= 80000 && n <= 92000);
         };
+        auto isKnownFieldGeometry = [](uint32_t w, uint32_t h) {
+            return (w == 1920 && h == 540) ||
+                   (w == 720 && (h == 288 || h == 240));
+        };
+
+        const bool receiverProgressiveLocked =
+                sig.locked && !sig.interlaced &&
+                sig.activeWidth > 0 && (sig.activeWidth & 1u) == 0u &&
+                sig.activeHeight > 0 &&
+                !isKnownFieldGeometry(sig.activeWidth, sig.activeHeight);
+
+        if (receiverProgressiveLocked && !hwInterlaced) {
+            const uint32_t expected = (sig.activeWidth * sig.activeHeight) / 2;
+            const uint32_t tol = expected / 50 + 64; // ~2%
+            if (frameWords + tol >= expected && frameWords <= expected + tol) {
+                return {sig.activeWidth, sig.activeHeight, expected, "measured-p", true, false};
+            }
+        }
 
         // The FPGA's own C0 field flag (b2 & 0x80) is normally the authoritative
         // scan-mode source; the receiver's STDI interlace bit is the tie-breaker.
@@ -134,16 +174,13 @@ namespace lgx2 {
         if (!interlaced && looksInterlacedWords(frameWords)) {
             // Some firmware leaves both scan-mode flags clear.
             interlaced = true;
-        } else if (interlaced && !sig.interlaced && !looksInterlacedWords(frameWords) &&
-                   sig.locked && sig.activeWidth > 0 && sig.activeHeight > 0) {
+        } else if (interlaced && receiverProgressiveLocked) {
             // Conversely, some SD firmware sets the C0 interlace bit spuriously
             // for progressive 480p/576p (and flaps it), which would weave them
             // into double-height 720x960 / 720x1152 pictures. If the receiver is
-            // locked and measures a progressive frame whose word count matches
-            // exactly what the FPGA is sending, trust the receiver. The guard
-            // above keeps genuine 1080i/576i/480i fields interlaced. (When the
-            // flag is clear - the other half of the flap - the else-branch below
-            // already returns the progressive mode directly.)
+            // locked and measures a progressive frame (not a half-height field
+            // dimension) whose word count matches what the FPGA is sending, trust
+            // the receiver.
             const uint32_t expected = (sig.activeWidth * sig.activeHeight) / 2;
             const uint32_t tol = expected / 50 + 64;  // ~2%
             if (frameWords + tol >= expected && frameWords <= expected + tol) {
@@ -153,16 +190,9 @@ namespace lgx2 {
         if (sig.locked && sig.activeWidth > 0 && (sig.activeWidth & 1u) == 0u) {
             uint32_t w = sig.activeWidth;
             if (interlaced) {
-                // Derive the field height from the observed word count only when
-                // the word count is an exact multiple of the line stride; an
-                // off-by-one corrupt field must fall through to the receiver-reported
-                // geometry so the CV-23 exact-size gate drops it.
-                uint32_t fieldH = (frameWords * 2) / w;
-                if (fieldH >= 100 && fieldH <= 700 &&
-                    static_cast<uint64_t>(w) * fieldH == static_cast<uint64_t>(frameWords) * 2u) {
-                    return {w, fieldH * 2, w * fieldH, "measured-i", true, true};
-                }
-                // Otherwise trust the receiver-reported geometry.
+                // Prefer receiver-reported activeHeight when available so a
+                // corrupt field with missing/extra scanlines cannot synthesize a
+                // bogus mode height and bypass the CV-23 exact-size drop gate.
                 if (sig.activeHeight > 0) {
                     uint32_t frameH = (sig.activeHeight <= 700) ? sig.activeHeight * 2 : sig.activeHeight;
                     frameH &= ~1u;
@@ -170,6 +200,12 @@ namespace lgx2 {
                     uint32_t atol = expected / 50 + 64;
                     if (frameWords + atol >= expected && frameWords <= expected + atol) {
                         return {w, frameH, w * (frameH / 2), "measured-i", true, true};
+                    }
+                } else {
+                    uint32_t fieldH = (frameWords * 2) / w;
+                    if (fieldH >= 100 && fieldH <= 700 &&
+                        static_cast<uint64_t>(w) * fieldH == static_cast<uint64_t>(frameWords) * 2u) {
+                        return {w, fieldH * 2, w * fieldH, "measured-i", true, true};
                     }
                 }
             } else if (sig.activeHeight > 0) {
@@ -197,29 +233,126 @@ namespace lgx2 {
         return {0, 0, 0, "unknown", false, false};
     }
 
-    void Device::onFrameData(uint8_t *data, uint32_t byteLength) {
-        // The transport delivers whole 32-bit words (byteLength is always a
-        // multiple of 4) and every buffer handed to us is 4-byte aligned, so a
-        // reinterpret_cast to uint32_t* is safe. All framing is little-endian,
-        // matching the FX3 FPGA stream (see PROTOCOL.md).
-        assert(data != nullptr || byteLength == 0);
-        assert(reinterpret_cast<std::uintptr_t>(data) % alignof(uint32_t) == 0);
+    bool Device::consumeAudioPayload(const uint32_t *d, uint32_t count, uint32_t &i) {
+        uint32_t avail = count - i;
+        uint32_t take = std::min(_remainingAudioWords, avail);
 
-        uint32_t count = byteLength / 4;
-        auto *d = reinterpret_cast<uint32_t *>(data);
-
-        // CV-01: prepend words held back from the previous transfer so markers
-        // that straddle a USB transfer boundary (C0, C1 trailer, audio header)
-        // are still parsed instead of being discarded.
-        std::vector<uint32_t> carried;
-        if (!_pendingWords.empty()) {
-            carried = std::move(_pendingWords);
-            _pendingWords.clear();
-            if (count != 0) {
-                carried.insert(carried.end(), d, d + count);
+        // Scan the audio payload slice for a genuine C0 marker in case a
+        // corrupted audio length or lost USB transfer caused the next video
+        // frame to start early.
+        for (uint32_t k = 0; k < take; ++k) {
+            uint32_t pos = i + k;
+            if (d[pos] == utils::FrameBuilder::VIDEO_FRAME_START_MARKER) {
+                if (pos + 1 < count) {
+                    uint8_t b0 = 0, b2 = 0;
+                    if (parseValidC0Meta(d[pos + 1], b0, b2)) {
+                        _inAudio = false;
+                        _remainingAudioWords = 0;
+                        _inAudioPadding = false;
+                        _frameBuilder.clearAudio();
+                        _droppedFrames++;
+                        _consecutiveValidFrames = 0;
+                        i = pos;
+                        return true;
+                    }
+                } else {
+                    if (k > 0) {
+                        _frameBuilder.buildAudio(reinterpret_cast<const uint8_t *>(d + i), k);
+                        _remainingAudioWords -= k;
+                    }
+                    holdWordsForNextTransfer(d, count, pos);
+                    i = count;
+                    return false;
+                }
             }
-            d = carried.data();
-            count = static_cast<uint32_t>(carried.size());
+        }
+
+        if (take > 0) {
+            _frameBuilder.buildAudio(reinterpret_cast<const uint8_t *>(d + i), take);
+            i += take;
+            _remainingAudioWords -= take;
+        }
+        if (_remainingAudioWords == 0) {
+            _inAudio = false;
+            uint32_t collectedBytes = _frameBuilder.audioFrameSize() * 4;
+            lgx2::VideoSignalInfo sig = _stream ? _stream->getVideoSignalInfo() : lgx2::VideoSignalInfo{};
+            const bool audioAllowed = !sig.valid || (sig.locked && !sig.outOfRange && sig.audioLocked);
+            if (audioAllowed && !_audioMuted && _consecutiveValidFrames >= 2) {
+                produceAudioData(reinterpret_cast<uint8_t *>(_frameBuilder.completeAudioFrame()), collectedBytes);
+            } else {
+                _frameBuilder.clearAudio();
+            }
+            _inAudioPadding = true;
+            return true;
+        }
+        return false;
+    }
+
+    void Device::onFrameData(uint8_t *data, uint32_t byteLength) {
+        // Normal USB transfers deliver 4-byte-aligned multiples of 32-bit words
+        // (zero-copy fast path); non-4-byte remainders or unaligned inputs are
+        // staged via _pendingBytes so arbitrary byte splits still align cleanly.
+        // All framing is little-endian, matching the FX3 FPGA stream (PROTOCOL.md).
+        assert(data != nullptr || byteLength == 0);
+        if (data == nullptr && byteLength > 0) return;
+
+        std::vector<uint32_t> carried;
+        const uint32_t *d = nullptr;
+        uint32_t count = 0;
+
+        const bool aligned4 = (_pendingByteCount == 0) &&
+                              ((byteLength & 3u) == 0u) &&
+                              (reinterpret_cast<std::uintptr_t>(data) % alignof(uint32_t) == 0);
+        if (aligned4) {
+            count = byteLength / 4;
+            d = reinterpret_cast<const uint32_t *>(data);
+            if (!_pendingWords.empty()) {
+                carried = std::move(_pendingWords);
+                _pendingWords.clear();
+                if (count != 0) {
+                    carried.insert(carried.end(), d, d + count);
+                }
+                d = carried.data();
+                count = static_cast<uint32_t>(carried.size());
+            }
+        } else {
+            const size_t totalBytes = static_cast<size_t>(_pendingByteCount) + byteLength;
+            const size_t wholeWords = totalBytes / 4;
+            const size_t newRem = totalBytes % 4;
+            if (wholeWords > 0) {
+                std::vector<uint8_t> staged;
+                staged.reserve(wholeWords * 4);
+                if (_pendingByteCount > 0) {
+                    staged.insert(staged.end(), _pendingBytes, _pendingBytes + _pendingByteCount);
+                }
+                const size_t fromDataWhole = wholeWords * 4 - _pendingByteCount;
+                if (fromDataWhole > 0 && data != nullptr) {
+                    staged.insert(staged.end(), data, data + fromDataWhole);
+                }
+                carried = std::move(_pendingWords);
+                _pendingWords.clear();
+                const size_t prevWords = carried.size();
+                carried.resize(prevWords + wholeWords);
+                std::memcpy(carried.data() + prevWords, staged.data(), wholeWords * 4);
+                d = carried.data();
+                count = static_cast<uint32_t>(carried.size());
+            } else if (!_pendingWords.empty()) {
+                carried = std::move(_pendingWords);
+                _pendingWords.clear();
+                d = carried.data();
+                count = static_cast<uint32_t>(carried.size());
+            }
+            uint8_t nextRem[3]{};
+            for (size_t r = 0; r < newRem; ++r) {
+                const size_t srcIdx = wholeWords * 4 + r;
+                nextRem[r] = (srcIdx < _pendingByteCount)
+                                 ? _pendingBytes[srcIdx]
+                                 : data[srcIdx - _pendingByteCount];
+            }
+            _pendingByteCount = static_cast<uint8_t>(newRem);
+            if (newRem > 0) {
+                std::memcpy(_pendingBytes, nextRem, newRem);
+            }
         }
 
         uint32_t i = 0;
@@ -232,82 +365,72 @@ namespace lgx2 {
 
         // 1. Drain audio continuation if transfer boundary straddled audio payload
         if (_inAudio) {
-            uint32_t avail = count - i;
-            uint32_t take = std::min(_remainingAudioWords, avail);
-            _frameBuilder.buildAudio(reinterpret_cast<uint8_t *>(d + i), take);
-            i += take;
-            _remainingAudioWords -= take;
-            if (_remainingAudioWords == 0) {
-                _inAudio = false;
-                uint32_t collectedBytes = _frameBuilder.audioFrameSize() * 4;
-                if (!_audioMuted && _consecutiveValidFrames >= 2) {
-                    produceAudioData(reinterpret_cast<uint8_t *>(_frameBuilder.completeAudioFrame()), collectedBytes);
-                } else {
-                    _frameBuilder.clearAudio();
-                }
-                _inAudioPadding = true;
-            } else {
+            if (!consumeAudioPayload(d, count, i)) {
                 return;
             }
         }
 
-        // 2. Initial lock hunt: discard any data before the first valid C0 header
-        if (!_streamLocked) {
-            _audioMuted = true;
-            _consecutiveValidFrames = 0;
-            _frameBuilder.clearAudio();
-            _frameBuilder.clearVideo();
-            _inVideo = false;
-            while (i + 1 < count) {
-                if (d[i] == utils::FrameBuilder::VIDEO_FRAME_START_MARKER) {
-                    uint32_t meta = d[i + 1];
-                    uint8_t b0 = meta & 0xFF;
-                    uint8_t b1 = (meta >> 8) & 0xFF;
-                    uint8_t b2 = (meta >> 16) & 0xFF;
-                    uint8_t b3 = (meta >> 24) & 0xFF;
-                    uint8_t chk = (b0 + b1 + b2 - 0x40) & 0xFF;
-                    if (_verbose) {
-                        if (++_c0HuntCount <= 10) {
-                            printf("[Debug] C0 candidate #%u at word %u: meta=0x%08x [b3=%02x, b2=%02x, b1=%02x, b0=%02x, chk=%02x, b1==1:%d, chk==b3:%d]\n",
-                                   _c0HuntCount, i, meta, b3, b2, b1, b0, chk, (b1 == 0x01), (chk == b3));
-                            fflush(stdout);
-                        }
-                    }
-                    if (b1 == 0x01 && (chk == b3)) {
-                        _streamLocked = true;
-                        // Start the visible drop count at stream lock: the resync
-                        // events while hunting for the first C0 are one-time
-                        // startup noise, not ongoing transport loss.
-                        _droppedFrames = 0;
-                        _receiverMismatchDrops = 0;
-                        _lastSeq = b0;
-                        _frameBuilder.clearVideo();
-                        _frameBuilder.clearAudio();
-                        _inAudioPadding = false;
-                        _inVideo = true;
-                        _fieldsWoven = 0;
-                        if (_verbose) {
-                            printf("[Debug] STREAM LOCKED to C0 at word %u, seq=0x%02x\n", i, b0);
-                            fflush(stdout);
-                        }
-                        i += 2;
-                        break;
-                    }
-                }
-                i++;
-            }
-            if (!_streamLocked) {
-                // CV-01: the hunt ran off the end of the transfer - hold the final
-                // word back, it may be the first half of a C0 header.
-                if (i < count) {
-                    holdWordsForNextTransfer(d, count, i);
-                }
-                return;
-            }
-        }
-
-        // 3. Main parser loop
+        // 2. Main parser loop (includes inline lock hunt when !_streamLocked so
+        //    mid-transfer reassertStream() immediately re-locks on the next C0)
         while (i < count) {
+            if (!_streamLocked) {
+                _audioMuted = true;
+                _consecutiveValidFrames = 0;
+                _frameBuilder.clearAudio();
+                _frameBuilder.clearVideo();
+                _inVideo = false;
+                while (i + 1 < count) {
+                    if (d[i] == utils::FrameBuilder::VIDEO_FRAME_START_MARKER) {
+                        uint32_t meta = d[i + 1];
+                        uint8_t b0 = 0, b2 = 0;
+                        const bool valid = parseValidC0Meta(meta, b0, b2);
+                        if (_verbose) {
+                            uint8_t b1 = (meta >> 8) & 0xFF;
+                            uint8_t b3 = (meta >> 24) & 0xFF;
+                            uint8_t chk = static_cast<uint8_t>(b0 + b1 + b2 - 0x40);
+                            if (++_c0HuntCount <= 10) {
+                                printf("[Debug] C0 candidate #%u at word %u: meta=0x%08x [b3=%02x, b2=%02x, b1=%02x, b0=%02x, chk=%02x, b1==1:%d, chk==b3:%d]\n",
+                                       _c0HuntCount, i, meta, b3, b2, b1, b0, chk, (b1 == 0x01), (chk == b3));
+                                fflush(stdout);
+                            }
+                        }
+                        if (valid) {
+                            _streamLocked = true;
+                            _currentFieldFlags = b2;
+                            if (!_hasEverLocked) {
+                                // Start the visible drop count at initial stream lock:
+                                // startup hunt noise is not ongoing transport loss.
+                                _hasEverLocked = true;
+                                _droppedFrames = 0;
+                                _receiverMismatchDrops = 0;
+                            }
+                            _lastSeq = b0;
+                            _frameBuilder.clearVideo();
+                            _frameBuilder.clearAudio();
+                            _inAudioPadding = false;
+                            _inVideo = true;
+                            _fieldsWoven = 0;
+                            if (_verbose) {
+                                printf("[Debug] STREAM LOCKED to C0 at word %u, seq=0x%02x\n", i, b0);
+                                fflush(stdout);
+                            }
+                            i += 2;
+                            break;
+                        }
+                    }
+                    i++;
+                }
+                if (!_streamLocked) {
+                    // CV-01: the hunt ran off the end of the transfer - hold the final
+                    // word back, it may be the first half of a C0 header.
+                    if (i < count) {
+                        holdWordsForNextTransfer(d, count, i);
+                    }
+                    return;
+                }
+                continue;
+            }
+
             // Skip audio padding (0xAA5555AA) up to the next marker
             if (_inAudioPadding) {
                 while (i < count && d[i] == utils::FrameBuilder::AUDIO_FRAME_END_MARKER) i++;
@@ -321,12 +444,8 @@ namespace lgx2 {
             // Check for C0 (VIDEO_FRAME_START_MARKER)
             if (d[i] == utils::FrameBuilder::VIDEO_FRAME_START_MARKER) {
                 if (i + 1 < count) {
-                    uint32_t meta = d[i + 1];
-                    uint8_t b0 = meta & 0xFF;
-                    uint8_t b1 = (meta >> 8) & 0xFF;
-                    uint8_t b2 = (meta >> 16) & 0xFF;
-                    uint8_t b3 = (meta >> 24) & 0xFF;
-                    if (b1 == 0x01 && (((b0 + b1 + b2 - 0x40) & 0xFF) == b3)) {
+                    uint8_t b0 = 0, b2 = 0;
+                    if (parseValidC0Meta(d[i + 1], b0, b2)) {
                         // Genuine C0 header marks the start of a new video frame / field.
                         _currentFieldFlags = b2;
                         if (_lastSeq >= 0 && b0 != nextFrameSeq(static_cast<uint8_t>(_lastSeq))) {
@@ -364,11 +483,8 @@ namespace lgx2 {
                 // A C0 word whose metadata failed validation (b1 != 0x01 or bad
                 // checksum) means this frame-start boundary cannot be trusted -
                 // typically a corrupt read during a mode switch / clock recovery.
-                // Absorbing the marker words as pixels would shift every remaining
-                // scanline by 2 words (4 px) and wrap the row stride, so the frame
-                // would still pass the word-count mode check and reach the display
-                // "misaligned". Discard the partial frame and resynchronise on the
-                // next genuine C0 instead.
+                // Discard the partial frame and advance by 1 word so an adjacent
+                // real C0 at d[i+1] is never skipped.
                 if (_inVideo || _frameBuilder.videoFrameSize() > 0) {
                     _frameBuilder.clearVideo();
                     _inVideo = false;
@@ -376,7 +492,7 @@ namespace lgx2 {
                     _droppedFrames++;
                     _fieldsWoven = 0;
                 }
-                i += 2;
+                i++;
                 continue;
             }
 
@@ -397,7 +513,7 @@ namespace lgx2 {
                     // 1. tb1 must be 0x02
                     // 2. Hardware FPGA checksum formula MUST match b4
                     // 3. Sequence counter must match current frame sequence
-                    // 4. Must have accumulated at least minimal valid field/frame size (>= 70,000 words)
+                    // 4. Must have accumulated at least minimal valid field/frame size (>= 40,000 words)
                     bool trailerValid = (tb1 == 0x02 && expectedChk == b4 &&
                                          (_lastSeq < 0 || tb0 == static_cast<uint8_t>(_lastSeq)));
 
@@ -416,8 +532,7 @@ namespace lgx2 {
                                    tb2, _syncDropCount);
                             fflush(stdout);
                         }
-                        i += 2;
-                        if (i < count && (d[i] < 0x10000 || (d[i] & 0xFF000000) == 0x00000000)) i++;
+                        i += 3;
                         continue;
                     }
 
@@ -431,151 +546,128 @@ namespace lgx2 {
                         uint32_t frameWords = _frameBuilder.videoFrameSize();
                         VideoMode mode = detectVideoMode(frameWords, (_currentFieldFlags & 0x80) != 0);
 
+                        lgx2::VideoSignalInfo sig = _stream ? _stream->getVideoSignalInfo() : lgx2::VideoSignalInfo{};
+                        const bool videoAllowed = !sig.valid || (sig.locked && !sig.outOfRange);
+
                         // Receiver cross-check (resolution-switch desync guard):
-                        // the ADV7604 reports the real input geometry. While the
-                        // source re-locks, the FPGA can emit a transitional frame
-                        // with a valid marker pair and an in-range word count for
-                        // the WRONG width - e.g. a 1920-wide 480-line remnant and
-                        // a 1280-wide 720-line frame both total 460800 words.
-                        // Presenting it with the locked stride wraps the right
-                        // side of every line ("duplicated / misaligned lines" for
-                        // a few frames). If a locked receiver contradicts the
-                        // detected width, drop the frame and let the parser and
-                        // status catch up.
+                        // if a locked receiver contradicts the detected width,
+                        // drop the frame and let the parser and status catch up.
                         bool receiverMismatch = false;
-                        if (mode.valid) {
-                            lgx2::VideoSignalInfo sig = _stream->getVideoSignalInfo();
-                            if (sig.locked && sig.activeWidth > 0 && sig.activeWidth != mode.width) {
-                                receiverMismatch = true;
-                            }
+                        if (mode.valid && sig.locked && sig.activeWidth > 0 && sig.activeWidth != mode.width) {
+                            receiverMismatch = true;
                         }
 
                         if (mode.valid && !receiverMismatch) {
-                            // Check mode stability hysteresis: require 4 consecutive matching frames
-                            if (mode.width == _activeWidth && mode.height == _activeHeight) {
-                                _pendingCount = 0;
-                            } else {
-                                if (mode.width == _pendingWidth && mode.height == _pendingHeight) {
-                                    _pendingCount++;
-                                    if (_pendingCount >= 4) {
-                                        printf("[Video] Mode switch locked: %ux%u (%s)\n", mode.width, mode.height, mode.name);
-                                        fflush(stdout);
-                                        _activeWidth = _pendingWidth;
-                                        _activeHeight = _pendingHeight;
-                                        _pendingCount = 0;
-                                        _fieldsWoven = 0; // CV-04: drop half-woven old-mode fields
-                                    }
-                                } else {
-                                    _pendingWidth = mode.width;
-                                    _pendingHeight = mode.height;
-                                    _pendingCount = 1;
+                            if (!videoAllowed) {
+                                // Unlocked or out-of-range source (e.g. ADV7604 free-run):
+                                // keep parser lock intact, but do not switch mode or
+                                // forward frames to V4L2/SDL, and keep audio muted.
+                                _fieldsWoven = 0;
+                                _consecutiveValidFrames = 0;
+                                if (!_audioMuted) {
+                                    _audioMuted = true;
+                                    if (_audioOutput) _audioOutput->clearAudio();
                                 }
-                            }
-
-                            // Only deliver frame if it matches the locked active mode
-                            if (mode.width == _activeWidth && mode.height == _activeHeight) {
-                                if (mode.interlaced) {
-                                    if (_interlacedBuffer.size() < mode.targetWords) {
-                                        _interlacedBuffer.resize(mode.targetWords, 0x80108010u);
-                                    }
-                                    uint32_t strideWords = mode.width / 2;
-                                    uint32_t fieldLines = mode.height / 2;
-                                    // CV-23: a field whose word count does not match
-                                    // the locked geometry is corrupt - weaving it with
-                                    // the other (good) field would blend shifted rows.
-                                    // Drop the field and wait for a clean pair instead
-                                    // of presenting a combed / skewed picture.
-                                    if (frameWords != strideWords * fieldLines) {
-                                        noteCorruptFrame(frameWords, mode.name, "invalid field size");
-                                        _fieldsWoven = 0;
+                            } else {
+                                // Check mode stability hysteresis: require 4 consecutive matching frames
+                                if (mode.width == _activeWidth && mode.height == _activeHeight) {
+                                    _pendingCount = 0;
+                                } else {
+                                    if (mode.width == _pendingWidth && mode.height == _pendingHeight) {
+                                        _pendingCount++;
+                                        if (_pendingCount >= 4) {
+                                            printf("[Video] Mode switch locked: %ux%u (%s)\n", mode.width, mode.height, mode.name);
+                                            fflush(stdout);
+                                            _activeWidth = _pendingWidth;
+                                            _activeHeight = _pendingHeight;
+                                            _pendingCount = 0;
+                                            _fieldsWoven = 0; // CV-04: drop half-woven old-mode fields
+                                        }
                                     } else {
-                                        // CV-04: determine the field parity. Use the
-                                        // device-supplied field index (C0 metadata b2
-                                        // bit 0, see PROTOCOL.md) only once it has been
-                                        // observed to actually alternate; otherwise some
-                                        // firmware holds it constant and weaving would
-                                        // never complete (1080i black screen). Fall back
-                                        // to a local toggle in that case.
-                                        bool deviceOdd = (_currentFieldFlags & 0x01) != 0;
-                                        int8_t deviceParity = deviceOdd ? 1 : 0;
-                                        if (_lastDeviceParity >= 0 && deviceParity != _lastDeviceParity &&
-                                            _deviceParityChanges < 0xFF) {
-                                            _deviceParityChanges++;
-                                            if (_deviceParityChanges >= 2) {
-                                                _deviceParityReliable = true;
+                                        _pendingWidth = mode.width;
+                                        _pendingHeight = mode.height;
+                                        _pendingCount = 1;
+                                    }
+                                }
+
+                                // Only deliver frame if it matches the locked active mode
+                                if (mode.width == _activeWidth && mode.height == _activeHeight) {
+                                    if (mode.interlaced) {
+                                        if (_interlacedBuffer.size() < mode.targetWords) {
+                                            _interlacedBuffer.resize(mode.targetWords, 0x80108010u);
+                                        }
+                                        uint32_t strideWords = mode.width / 2;
+                                        uint32_t fieldLines = mode.height / 2;
+                                        // CV-23: a field whose word count does not match
+                                        // the locked geometry is corrupt - drop it.
+                                        if (frameWords != strideWords * fieldLines) {
+                                            noteCorruptFrame(frameWords, mode.name, "invalid field size");
+                                            _fieldsWoven = 0;
+                                        } else {
+                                            // CV-04: use device field index once observed
+                                            // to alternate twice; otherwise fall back to a
+                                            // local toggle so constant-flag firmware still
+                                            // weaves. Never flip onto the wrong scanlines
+                                            // once device parity is reliable.
+                                            bool deviceOdd = (_currentFieldFlags & 0x01) != 0;
+                                            int8_t deviceParity = deviceOdd ? 1 : 0;
+                                            if (_lastDeviceParity >= 0 && deviceParity != _lastDeviceParity &&
+                                                _deviceParityChanges < 0xFF) {
+                                                _deviceParityChanges++;
+                                                if (_deviceParityChanges >= 2) {
+                                                    _deviceParityReliable = true;
+                                                }
+                                            }
+                                            _lastDeviceParity = deviceParity;
+
+                                            bool oddField;
+                                            if (_deviceParityReliable) {
+                                                oddField = deviceOdd;
+                                            } else {
+                                                _weaveToggle = !_weaveToggle;
+                                                oddField = _weaveToggle;
+                                                if (_fieldsWoven & (oddField ? 0x02 : 0x01)) {
+                                                    oddField = !oddField;
+                                                }
+                                            }
+                                            uint32_t *srcField = _frameBuilder.videoFrameData();
+                                            for (uint32_t y = 0; y < fieldLines && (y * strideWords) < frameWords; y++) {
+                                                uint32_t dstLine = oddField ? (y * 2 + 1) : (y * 2);
+                                                memcpy(_interlacedBuffer.data() + dstLine * strideWords,
+                                                       srcField + y * strideWords,
+                                                       strideWords * sizeof(uint32_t));
+                                            }
+                                            _fieldsWoven |= oddField ? 0x02 : 0x01;
+                                            if (_fieldsWoven == 0x03) {
+                                                _fieldsWoven = 0;
+                                                _validFrames++;
+                                                _skewRun = 0;
+                                                if (_validFrames <= 5 || (_validFrames % 120) == 0) {
+                                                    printf("[Video] Woven interlaced frame: %ux%u b2=0x%02x hwInt=%d parityReliable=%d fieldWords=%u\n",
+                                                           _activeWidth, _activeHeight, _currentFieldFlags,
+                                                           (_currentFieldFlags & 0x80) != 0, _deviceParityReliable, frameWords);
+                                                    fflush(stdout);
+                                                }
+                                                produceVideoData(mode.targetWords, _activeWidth, _activeHeight,
+                                                                 reinterpret_cast<uint8_t *>(_interlacedBuffer.data()));
                                             }
                                         }
-                                        _lastDeviceParity = deviceParity;
-
-                                        bool oddField;
-                                        if (_deviceParityReliable) {
-                                            oddField = deviceOdd;
+                                    } else {
+                                        if (frameWords != mode.targetWords) {
+                                            noteCorruptFrame(frameWords, mode.name, "locked-mode size mismatch");
                                         } else {
-                                            _weaveToggle = !_weaveToggle;
-                                            oddField = _weaveToggle;
-                                        }
-                                        // If the chosen parity is already woven for this
-                                        // frame, the opposite field was dropped or the
-                                        // device flag is stuck. Use the free slot so the
-                                        // weave still completes instead of waiting forever
-                                        // (which shows as a black/never-updating 1080i
-                                        // picture).
-                                        if (_fieldsWoven & (oddField ? 0x02 : 0x01)) {
-                                            oddField = !oddField;
-                                        }
-                                        uint32_t *srcField = _frameBuilder.videoFrameData();
-                                        for (uint32_t y = 0; y < fieldLines && (y * strideWords) < frameWords; y++) {
-                                            uint32_t dstLine = oddField ? (y * 2 + 1) : (y * 2);
-                                            memcpy(_interlacedBuffer.data() + dstLine * strideWords,
-                                                   srcField + y * strideWords,
-                                                   strideWords * sizeof(uint32_t));
-                                        }
-                                        _fieldsWoven |= oddField ? 0x02 : 0x01;
-                                        // Only present a complete woven frame once both fields
-                                        // have been written; a half-written weave would combine
-                                        // newly captured lines with stale ones.
-                                        if (_fieldsWoven == 0x03) {
-                                            _fieldsWoven = 0;
                                             _validFrames++;
                                             _skewRun = 0;
-                                            if (_validFrames <= 5 || (_validFrames % 120) == 0) {
-                                                printf("[Video] Woven interlaced frame: %ux%u b2=0x%02x hwInt=%d parityReliable=%d fieldWords=%u\n",
-                                                       _activeWidth, _activeHeight, _currentFieldFlags,
-                                                       (_currentFieldFlags & 0x80) != 0, _deviceParityReliable, frameWords);
-                                                fflush(stdout);
-                                            }
                                             produceVideoData(mode.targetWords, _activeWidth, _activeHeight,
-                                                             reinterpret_cast<uint8_t *>(_interlacedBuffer.data()));
+                                                             reinterpret_cast<uint8_t *>(_frameBuilder.videoFrameData()));
                                         }
                                     }
                                 } else {
-                                    // CV-23: a frame whose word count differs from the
-                                    // locked geometry is corrupt by construction - a
-                                    // single word lost or duplicated mid-frame shifts
-                                    // every following scanline by 1 word (2 px), so
-                                    // padding / truncating and presenting it would put
-                                    // a permanent "skewed lines" seam into the picture.
-                                    // Drop instead: a skipped frame is invisible next
-                                    // to a misaligned one, and the next genuine C0
-                                    // re-anchors the raster.
-                                    if (frameWords != mode.targetWords) {
-                                        noteCorruptFrame(frameWords, mode.name, "locked-mode size mismatch");
-                                    } else {
-                                        _validFrames++;
-                                        _skewRun = 0;
-                                        produceVideoData(mode.targetWords, _activeWidth, _activeHeight,
-                                                         reinterpret_cast<uint8_t *>(_frameBuilder.videoFrameData()));
-                                    }
+                                    // Not the locked mode: discard any half-woven field state
+                                    _fieldsWoven = 0;
                                 }
-                            } else {
-                                // Not the locked mode: discard any half-woven field state
-                                _fieldsWoven = 0;
                             }
                         } else if (receiverMismatch) {
-                            // Transitional frame whose detected width contradicts
-                            // the locked receiver: drop it without touching the
-                            // mode hysteresis, so a wrong-width frame can never be
-                            // locked or presented.
                             if (++_receiverMismatchDrops <= 3 || (_receiverMismatchDrops % 300) == 0) {
                                 printf("[Video] Dropped transitional frame: %u words -> %ux%u (%s) contradicts receiver width\n",
                                        frameWords, mode.width, mode.height, mode.name);
@@ -596,9 +688,8 @@ namespace lgx2 {
                         _frameBuilder.clearVideo();
                         _inVideo = false;
 
-                        // Skip C1 marker + trailer words:
-                        i += 2;
-                        if (i < count && (d[i] < 0x10000 || (d[i] & 0xFF000000) == 0x00000000)) i++;
+                        // Skip 3-word C1 marker + trailer
+                        i += 3;
                         continue;
                     }
                 } else if (i + 2 >= count) {
@@ -608,13 +699,7 @@ namespace lgx2 {
                     return;
                 }
 
-                // Lone C1: a frame-end marker whose trailer failed validation (bad
-                // checksum, tb1 != 0x02, sequence mismatch, or frame size < 40000
-                // words). The marker still marks the frame boundary with high
-                // confidence - absorbing it as pixels would shift the remaining
-                // scanlines by 2 words and present a wrapped, misaligned frame.
-                // End the frame here and discard the partial result; the parser
-                // resumes cleanly at the next genuine C0.
+                // Lone C1: end and discard the partial frame; resume at next C0.
                 if (_inVideo || _frameBuilder.videoFrameSize() > 0) {
                     _frameBuilder.clearVideo();
                     _inVideo = false;
@@ -631,24 +716,14 @@ namespace lgx2 {
                 if (i + 1 < count) {
                     uint32_t rawLen = d[i + 1];
                     uint32_t audioBytes = (((rawLen >> 16) & 0xFF) << 8) | ((rawLen >> 24) & 0xFF);
-                    if (audioBytes >= 512 && audioBytes <= 8192 && (audioBytes & 3u) == 0u) {
-                        uint32_t audioWords = audioBytes / 4;
+                    if (audioBytes >= 512 && audioBytes <= utils::FrameBuilder::MAX_AUDIO_BYTES &&
+                        (audioBytes & 3u) == 0u) {
+                        _inAudio = true;
+                        _remainingAudioWords = audioBytes / 4;
+                        _frameBuilder.clearAudio();
                         i += 2; // skip marker + len word
-                        uint32_t avail = count - i;
-                        uint32_t take = std::min(audioWords, avail);
-                        _frameBuilder.buildAudio(reinterpret_cast<uint8_t *>(d + i), take);
-                        i += take;
-                        _remainingAudioWords = audioWords - take;
-                        if (_remainingAudioWords == 0) {
-                            uint32_t collectedBytes = _frameBuilder.audioFrameSize() * 4;
-                            if (!_audioMuted && _consecutiveValidFrames >= 2) {
-                                produceAudioData(reinterpret_cast<uint8_t *>(_frameBuilder.completeAudioFrame()), collectedBytes);
-                            } else {
-                                _frameBuilder.clearAudio();
-                            }
-                            _inAudioPadding = true;
-                        } else {
-                            _inAudio = true;
+                        if (!consumeAudioPayload(d, count, i)) {
+                            return;
                         }
                         continue;
                     }
@@ -660,7 +735,7 @@ namespace lgx2 {
                 }
 
                 if (_inVideo && _frameBuilder.videoFrameSize() < CV710_MAX_FRAME_WORDS) {
-                    _frameBuilder.buildVideo(reinterpret_cast<uint8_t *>(d + i), 1);
+                    _frameBuilder.buildVideo(reinterpret_cast<const uint8_t *>(d + i), 1);
                 }
                 i++;
                 continue;
@@ -684,7 +759,7 @@ namespace lgx2 {
                         slice = CV710_MAX_FRAME_WORDS - curWords;
                     }
                     if (slice > 0) {
-                        _frameBuilder.buildVideo(reinterpret_cast<uint8_t *>(d + start), slice);
+                        _frameBuilder.buildVideo(reinterpret_cast<const uint8_t *>(d + start), slice);
                     }
                 }
             }
@@ -692,14 +767,37 @@ namespace lgx2 {
     }
 
     void Device::produceVideoData(uint32_t frameSize, uint32_t width, uint32_t height, uint8_t *data) {
-        _videoOutput->videoFrameAvailable((uint32_t *) data, width, height);
+        const lgx2::VideoSignalInfo sig = _stream ? _stream->getVideoSignalInfo() : lgx2::VideoSignalInfo{};
+        const bool videoAllowed = !sig.valid || (sig.locked && !sig.outOfRange);
+        if (!videoAllowed) {
+            if (!_audioMuted) {
+                _audioMuted = true;
+                if (_audioOutput) _audioOutput->clearAudio();
+            }
+            _consecutiveValidFrames = 0;
+            return;
+        }
+
+        if (_videoOutput) {
+            _videoOutput->videoFrameAvailable((uint32_t *) data, width, height);
+        }
 
         auto now = std::chrono::steady_clock::now();
         _lastValidVideoTime = now;
-        _consecutiveValidFrames++;
         _autoResyncsThisEpisode = 0; // CV-23b: a valid frame ends any stuck episode
-        if (_consecutiveValidFrames >= 2) {
-            _audioMuted = false;
+
+        const bool audioAllowed = !sig.valid || (sig.locked && !sig.outOfRange && sig.audioLocked);
+        if (audioAllowed) {
+            _consecutiveValidFrames++;
+            if (_consecutiveValidFrames >= 2) {
+                _audioMuted = false;
+            }
+        } else {
+            if (!_audioMuted) {
+                _audioMuted = true;
+                if (_audioOutput) _audioOutput->clearAudio();
+            }
+            _consecutiveValidFrames = 0;
         }
 
         if (_verbose) {
@@ -727,7 +825,10 @@ namespace lgx2 {
                        frameSize);
                 fflush(stdout);
             }
-            _videoOutput->updateMetrics({_stream->getVideoSignalInfo(), _measuredFps, _validFrames, _droppedFrames});
+            if (_videoOutput) {
+                _videoOutput->updateMetrics({_stream ? _stream->getVideoSignalInfo() : VideoSignalInfo{},
+                                             _measuredFps, _validFrames, _droppedFrames});
+            }
             _fpsTimestamp = now;
             _videoFrameCount = 0;
             _minVideoFrameSize = UINT32_MAX;
@@ -736,7 +837,9 @@ namespace lgx2 {
     }
 
     void Device::produceAudioData(uint8_t *data, uint32_t byteLength) {
-        _audioOutput->audioFrameAvailable((uint32_t *) data, byteLength);
+        if (_audioOutput) {
+            _audioOutput->audioFrameAvailable((uint32_t *) data, byteLength);
+        }
     }
 
     void Device::reassertStream() {
@@ -761,6 +864,7 @@ namespace lgx2 {
         _inAudioPadding = false;
         _remainingAudioWords = 0;
         _pendingWords.clear();
+        _pendingByteCount = 0;
         _frameBuilder.clearVideo();
         _frameBuilder.clearAudio();
         _fieldsWoven = 0;
@@ -838,8 +942,8 @@ namespace lgx2 {
     }
 
     void Device::shutdown() {
-        _videoOutput->shutdownVideo();
-        _audioOutput->shutdownAudio();
-        _stream->shutdownStream();
+        if (_videoOutput) _videoOutput->shutdownVideo();
+        if (_audioOutput) _audioOutput->shutdownAudio();
+        if (_stream) _stream->shutdownStream();
     }
 }

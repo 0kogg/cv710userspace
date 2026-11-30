@@ -7,6 +7,7 @@
 #include <chrono>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace sdl {
 
@@ -71,6 +72,7 @@ namespace sdl {
         void updateTextureFormat();
         void loadSplashBitmaps();
         void loadFont();
+        void noteTextureUpdateError();
         void convertYuy2ToRgba(const uint32_t *src, uint32_t *dst, int srcWidth, int dstWidth, int dstHeight, int step);
 
         SDL_Window *_window{nullptr};
@@ -89,6 +91,8 @@ namespace sdl {
         AspectMode _aspectMode{AspectMode::Stretch};  // CV-24
         uint32_t *_rgbaBuffer{nullptr};
         size_t _rgbaCapacity{0};
+        std::vector<uint32_t> _yuy2ScaledBuffer;
+        uint32_t _textureErrorCount{0};
         int _srcWidth{1920};
         int _srcHeight{1080};
         int _texWidth{1920};
