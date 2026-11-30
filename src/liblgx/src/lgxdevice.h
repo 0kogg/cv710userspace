@@ -17,7 +17,7 @@ namespace lgx2 {
     class ErrorSink {
     public:
         virtual ~ErrorSink() = default;
-        virtual void catchErrors(const std::function<void()> &run) = 0;
+        virtual bool catchErrors(const std::function<void()> &run) = 0;
     };
 
     class Logger {
@@ -151,7 +151,7 @@ namespace lgx2 {
 
         bool isDeviceAvailable(DeviceType deviceType);
 
-        void initialise(DeviceType deviceType, VideoScale videoScale);
+        bool initialise(DeviceType deviceType, VideoScale videoScale);
 
         void run();
 
@@ -223,16 +223,17 @@ namespace lgx2 {
 
         // CV710 protocol state
         bool _streamLocked{false};
+        bool _hasEverLocked{false};
         int _lastSeq{-1};
         uint32_t _droppedFrames{0};
         uint32_t _validFrames{0};
 
-        // CV-01: words that could not be parsed because a marker straddled a USB
-        // transfer boundary. Prepended to the next transfer so headers/trailers
-        // are never dropped. Bounded: only C0 (1 word), C1 (3 words), the audio
-        // header (2 words) and a trailing lock-hunt word (1) can be held back.
+        // CV-01: words (and sub-word trailing bytes) that could not be parsed
+        // because a marker or word straddled a USB transfer boundary.
         static constexpr uint32_t MAX_PENDING_WORDS = 16;
         std::vector<uint32_t> _pendingWords;
+        uint8_t _pendingBytes[3]{};
+        uint8_t _pendingByteCount{0};
 
         // CV-14: per-instance diagnostics (previously function-local statics,
         // which leaked state across Device instances/sessions)
@@ -303,6 +304,11 @@ namespace lgx2 {
         std::vector<uint32_t> _interlacedBuffer;
 
         void onFrameData(uint8_t *data, uint32_t byteLength);
+
+        // Consume pending audio words while scanning for an interrupting genuine C0.
+        // Returns true if parsing should continue in the main loop at `i`, false if
+        // the transfer ended mid-audio (or held a trailing C0 word).
+        bool consumeAudioPayload(const uint32_t *words, uint32_t count, uint32_t &i);
 
         // CV-01: hold back words starting at `start` for the next transfer
         void holdWordsForNextTransfer(const uint32_t *words, uint32_t count, uint32_t start);

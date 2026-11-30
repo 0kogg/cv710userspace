@@ -1,18 +1,21 @@
 #ifndef LGX2USERSPACE_OPTIONPARSER_H
 #define LGX2USERSPACE_OPTIONPARSER_H
 
+#include <memory>
 #include <liblgx.h>
 
 namespace app {
     class OptionParser {
     public:
+        ~OptionParser() = default;
         bool process(int argc, char **argv);
+        int exitCode() const { return _exitCode; }
 
-        lgx2::VideoOutput *videoOutput();
-        lgx2::AudioOutput *audioOutput();
-        lgx2::Logger *logger();
+        std::unique_ptr<lgx2::VideoOutput> takeVideoOutput();
+        std::unique_ptr<lgx2::AudioOutput> takeAudioOutput();
+        std::unique_ptr<lgx2::Logger> takeLogger();
         lgx2::DeviceType deviceType();
-        lgx2::Stream *stream();
+        std::unique_ptr<lgx2::Stream> takeStream();
 
         lgx2::VideoScale scale();
         const std::string &colorspace() const { return _colorspace; }
@@ -32,11 +35,11 @@ namespace app {
         bool verbose() const { return _logger != nullptr; }
 
     private:
-        lgx2::VideoOutput *_videoOutput{nullptr};
-        lgx2::AudioOutput *_audioOutput{nullptr};
-        lgx2::Logger *_logger{nullptr};
+        std::unique_ptr<lgx2::VideoOutput> _videoOutput;
+        std::unique_ptr<lgx2::AudioOutput> _audioOutput;
+        std::unique_ptr<lgx2::Logger> _logger;
         lgx2::DeviceType _deviceType{lgx2::DeviceType::CV710};
-        lgx2::Stream *_stream{nullptr};
+        std::unique_ptr<lgx2::Stream> _stream;
         lgx2::VideoScale _scale{lgx2::VideoScale::Full};
         std::string _colorspace{""};
         std::string _aspect{""};
@@ -46,6 +49,7 @@ namespace app {
         bool _audioLoopback{false};
         bool _v4l2Output{false};
         std::string _cvx8897Conversion{""};
+        int _exitCode{0};
 
         void cleanup();
     };

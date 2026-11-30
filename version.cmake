@@ -1,6 +1,7 @@
 
 ## Lovingly borrowed from https://www.mattkeeter.com/blog/2018-01-06-versioning/
-execute_process(COMMAND git log --pretty=format:'%h' -n 1
+execute_process(COMMAND git log --pretty=format:%h -n 1
+        WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}"
         OUTPUT_VARIABLE GIT_REV
         ERROR_QUIET)
 
@@ -14,18 +15,28 @@ if ("${GIT_REV}" STREQUAL "")
     set(GIT_BRANCH "N/A")
 else()
     execute_process(
-            COMMAND bash -c "git diff --quiet --exit-code || echo +"
-            OUTPUT_VARIABLE GIT_DIFF)
+            COMMAND git diff --quiet --exit-code
+            WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}"
+            RESULT_VARIABLE GIT_DIFF_RC
+            ERROR_QUIET)
+    if (NOT GIT_DIFF_RC EQUAL 0)
+        set(GIT_DIFF "+")
+    else()
+        set(GIT_DIFF "")
+    endif()
     execute_process(
             COMMAND git describe --exact-match --tags
+            WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}"
             OUTPUT_VARIABLE GIT_TAG ERROR_QUIET)
     execute_process(
             COMMAND git rev-parse --abbrev-ref HEAD
-            OUTPUT_VARIABLE GIT_BRANCH)
+            WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}"
+            OUTPUT_VARIABLE GIT_BRANCH
+            ERROR_QUIET)
 
     string(STRIP "${GIT_REV}" GIT_REV)
-    string(SUBSTRING "${GIT_REV}" 1 7 GIT_REV)
-    string(STRIP "${GIT_DIFF}" GIT_DIFF)
+    # %h is already abbreviated to 7 characters.  The old SUBSTRING(1 7)
+    # dropped the first hex digit and produced a 6-character revision.
     string(STRIP "${GIT_TAG}" GIT_TAG)
     string(STRIP "${GIT_BRANCH}" GIT_BRANCH)
 endif()
@@ -36,12 +47,17 @@ const char* GIT_REV=\"${GIT_REV}${GIT_DIFF}\";
 const char* GIT_TAG=\"${GIT_TAG}\";
 const char* GIT_BRANCH=\"${GIT_BRANCH}\";")
 
-if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/version.h)
-    file(READ ${CMAKE_CURRENT_SOURCE_DIR}/src/version.h VERSION_)
+# Generate into the build tree, never the source tree: configuring out of
+# source must not dirty the checkout or race with parallel builds.  The CLI
+# picks this directory up from CMAKE_BINARY_DIR.
+set(VERSION_HEADER "${CMAKE_BINARY_DIR}/version.h")
+
+if(EXISTS "${VERSION_HEADER}")
+    file(READ "${VERSION_HEADER}" VERSION_)
 else()
     set(VERSION_ "")
 endif()
 
 if (NOT "${VERSION}" STREQUAL "${VERSION_}")
-    file(WRITE ${CMAKE_CURRENT_SOURCE_DIR}/src/version.h "${VERSION}")
+    file(WRITE "${VERSION_HEADER}" "${VERSION}")
 endif()

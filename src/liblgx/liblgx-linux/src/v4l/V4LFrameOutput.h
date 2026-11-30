@@ -20,6 +20,8 @@ namespace v4l {
 
         void shutdownVideo() override;
 
+        void updateMetrics(const lgx2::DisplayMetrics &metrics) override;
+
     private:
         // Negotiate the V4L2 output format for the given geometry. Returns true
         // when the device is (now) configured for that size. Safe to call
@@ -41,6 +43,7 @@ namespace v4l {
         // CV-17: only write a frame to the loopback device when a new one has
         // actually arrived, instead of on every main-loop iteration.
         bool     _newFrame{false};
+        bool     _signalAllowed{true};
 
         uint64_t _droppedMismatch{0};
     };

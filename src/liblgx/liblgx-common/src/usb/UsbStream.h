@@ -30,10 +30,16 @@ namespace libusb {
         void submitTransfer(libusb_transfer *transfer);
         void signalError(const char *message);
         void onTransferStalled(libusb_transfer *transfer);
-        int noteTransferError();
+        int noteTransferError(int &consecutiveOut);
+        void resetConsecutiveTransferErrors() {
+            _consecutiveTransferErrors.store(0, std::memory_order_relaxed);
+        }
 
         bool isShuttingDown() const { return _shuttingDown.load(std::memory_order_acquire); }
-        void decrementActiveTransfers() { _activeTransfers.fetch_sub(1, std::memory_order_relaxed); }
+        void decrementActiveTransfers() { _activeTransfers.fetch_sub(1, std::memory_order_acq_rel); }
+
+        // CV-08 / finite timeout: abort if non-timeout transport errors persist
+        static constexpr int MAX_CONSECUTIVE_TRANSFER_ERRORS = 50;
 
         void setVideoInput(lgx2::VideoInputSource source) override;
         void setFastBootstrap(bool fast) override { _fastBootstrap = fast; }
@@ -97,13 +103,13 @@ namespace libusb {
 
         int _droppedTransfers{0};
         int _queuedTransfers{0};
-        int _queueHighWater{0};
+        std::atomic<int> _queueHighWater{0};
         int _backlogWarnings{0};
         std::chrono::steady_clock::time_point _lastDropLog{};
 
+        libusb_context *_usbCtx{nullptr};
         libusb_device_handle *_dev;
         bool _interfaceClaimed{false};
-        bool _libusbInited{false};
         bool _shutdownDone{false};
         lgx2::VideoInputSource _inputSource{lgx2::VideoInputSource::HDMI};
         bool _fastBootstrap{false};
@@ -122,8 +128,10 @@ namespace libusb {
 
         std::vector<libusb_transfer *> _transfers;
         std::atomic<int> _activeTransfers{0};
-        std::atomic<int> _submitFailures{0};     // CV-08
-        std::atomic<int> _transferErrorCount{0}; // CV-14: was a function-local static
+        std::atomic<int> _submitFailures{0};             // CV-08
+        std::atomic<int> _transferErrorCount{0};         // CV-14: was a function-local static
+        std::atomic<int> _consecutiveTransferErrors{0};  // cap consecutive non-timeout errors
+        std::mutex _transferMutex;                       // serialise _shuttingDown with submit/cancel
 
         // CV-12: transfers parked while the endpoint halt is cleared by the
         // main thread in update()
@@ -143,13 +151,20 @@ namespace libusb {
         mutable std::mutex _errorMutex;
         std::string _errorMessage;
 
-        // CV-03: control worker state. _controlMutex serialises every EP1
-        // control transaction (held only inside the sendI2c*/sendResetStreamDma
-        // leaf functions, so no nesting occurs); _signalMutex only guards the
-        // cached status snapshot and is held briefly so the render thread never
+        // CV-03: control worker state. _statusQueryMutex serialises the entire
+        // queryVideoSignalStatus() entry point (control worker + P hotkey) so
+        // status state, logging fields, and CVX8897 keys/uploads never race.
+        // Lock order: _statusQueryMutex -> _controlMutex or _signalMutex (never
+        // nested between _controlMutex and _signalMutex).
+        // _controlMutex serialises every EP1 control transaction (held only inside
+        // the sendI2c*/sendResetStreamDma leaf functions); _signalMutex only guards
+        // the cached status snapshot and is held briefly so the render thread never
         // blocks behind a slow I2C transaction.
         std::thread _controlThread;
         std::atomic<bool> _controlStop{false};
+        std::atomic<bool> _controlRunning{false};
+        std::atomic<std::thread::id> _controlThreadId{};
+        std::mutex _statusQueryMutex;
         std::mutex _controlMutex;
         mutable std::mutex _signalMutex;
 
@@ -185,6 +200,7 @@ namespace libusb {
         // Raw recorder (env LGX_RECORD=path, LGX_RECORD_MB=size). Records every
         // completed transfer on the USB thread *before* the queue-drop decision,
         // so the file is the exact wire stream. Written out at shutdown.
+        std::mutex _recordMutex;
         std::string _recordPath;
         std::vector<uint8_t> _record;
         size_t _recordCap{0};

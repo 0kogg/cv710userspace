@@ -34,23 +34,9 @@ instead of the frozen last frame when there is no usable picture:
 | `aver_custom_hdcp_protection.bmp` | HDCP handshake failed / protected stream |
 | `aver_custom_content_protection.bmp` | Protected content, capture not permitted |
 
-All four sit in `assets/` in this repo. Until now only the no-signal bitmap
-was ever loaded, so an out-of-range source (4K, over-budget PC timing) looked
-identical to an unplugged cable. CV-27 wires the second state:
-
-- **Userspace SDL path** — `SdlVideoOutput::loadSplashBitmaps()` now loads
-  **no-signal** and **out-of-range** (slots 0 and 1) and
-  `renderSplashScreen()` picks between them from
-  `VideoSignalInfo::outOfRange`.
-- **Kernel V4L2 port** — the same two overlays are embedded as YUY2 and
-  blitted into queued vb2 buffers after 250 ms of no recognized frames
-  (see the kernel repo's `avmcv710-status.c`).
-
-The HDCP/content-protection bitmaps are intentionally **not** loaded: nothing
-in either driver reads the ADV7604 HDCP map yet, so there is no state to key
-them on. Adding them means first verifying an HDCP-authentication status
-register (the vendor uses the `HDCPHandshake` / `HDCP authenticated` paths,
-but the exact register is not in the strings).
+CV-27 mapped no-signal and out-of-range to separate standby states.
+The current SDL preview and kernel driver draw original standby messages
+for those states. The filenames above document the vendor package layout.
 
 ---
 
@@ -135,7 +121,7 @@ ReadRegister / SetAllOutputMode / SetMode / SetParam`. This is where the
 official app's "Video Input Frame Rate [30p]/[25p]" options come from: it
 halves the frame rate in hardware rather than dropping frames in software.
 
-**Status in this project: tables extracted, runtime switch not yet wired.**
+**Status in this project: tables extracted and runtime switch wired (CV-28).**
 We capture at the source's native rate and let the host drop/convert. The
 actual register byte sequences were recovered from `libC877Driver.dylib` and
 cross-checked byte-for-byte against `avmu3_x64.sys`; they now live in
@@ -180,6 +166,6 @@ drivers must serialise the command+response pair.
   (`cvx8897_tables.json`, `extract_cvx8897.py`, `xcheck_cvx8897_win.py`,
   `gen_cvx8897_header.py`).
 
-The CVX8897 converter tables are extracted (§5, devlog 04) but the runtime
-switch is not yet wired; the HDCP/content-protection overlays (§2) remain open.
-Both are tracked as such rather than half-implemented.
+The CVX8897 converter tables are extracted (§5, devlog 04) and the runtime
+switch is wired via `--convert`; the HDCP/content-protection overlays (§2)
+remain intentionally out of scope.

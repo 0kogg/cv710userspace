@@ -7,7 +7,7 @@ namespace error {
 
     class MacOsErrorSink : public lgx2::ErrorSink {
     public:
-        void catchErrors(const std::function<void ()> &run) override;
+        bool catchErrors(const std::function<void ()> &run) override;
     };
 
 } // error

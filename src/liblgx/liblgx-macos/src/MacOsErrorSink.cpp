@@ -1,14 +1,18 @@
 #include "MacOsErrorSink.h"
 
+#include <exception>
 #include <iostream>
 
 namespace error {
-    void MacOsErrorSink::catchErrors(const std::function<void()> &run) {
+    bool MacOsErrorSink::catchErrors(const std::function<void()> &run) {
         try {
             run();
-        } catch(std::exception &e) {
+            return true;
+        } catch (const std::exception &e) {
             std::cerr << "Error: " << e.what() << std::endl;
-            exit(-1);
+        } catch (...) {
+            std::cerr << "Error: unknown exception" << std::endl;
         }
+        return false;
     }
 }

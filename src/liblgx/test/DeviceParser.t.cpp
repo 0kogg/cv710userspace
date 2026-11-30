@@ -104,7 +104,7 @@ public:
 
 class RunErrorSink : public lgx2::ErrorSink {
 public:
-    void catchErrors(const std::function<void()> &run) override { run(); }
+    bool catchErrors(const std::function<void()> &run) override { run(); return true; }
 };
 
 } // namespace

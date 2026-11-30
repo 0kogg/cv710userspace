@@ -4,16 +4,20 @@
 
 namespace ao {
 
+    AoAudioOutput::~AoAudioOutput() {
+        shutdownAudio();
+    }
+
     void AoAudioOutput::initialiseAudio() {
         ao_initialize();
+        _initialised = true;
 
-        ao_sample_format format{
-                .bits = 16,
-                .rate = 48000,
-                .channels = 2,
-                .byte_format = AO_FMT_LITTLE,
-                .matrix = const_cast<char*>("L,R")
-        };
+        ao_sample_format format{};
+        format.bits = 16;
+        format.rate = 48000;
+        format.channels = 2;
+        format.byte_format = AO_FMT_LITTLE;
+        format.matrix = const_cast<char*>("L,R");
 
         _device = ao_open_live(0, &format, nullptr);
     }
@@ -28,7 +32,13 @@ namespace ao {
     }
 
     void AoAudioOutput::shutdownAudio() {
-        ao_close(_device);
-        ao_shutdown();
+        if (_device) {
+            ao_close(_device);
+            _device = nullptr;
+        }
+        if (_initialised) {
+            ao_shutdown();
+            _initialised = false;
+        }
     }
 }

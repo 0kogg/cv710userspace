@@ -40,6 +40,7 @@ static void usbTransferComplete(struct libusb_transfer *transfer) {
     }
 
     if (transfer->status == LIBUSB_TRANSFER_COMPLETED) {
+        stream->resetConsecutiveTransferErrors();
         stream->onFrameData(transfer);
     } else if (transfer->status == LIBUSB_TRANSFER_NO_DEVICE) {
         fprintf(stderr, "USB capture device was disconnected\n");
@@ -54,11 +55,27 @@ static void usbTransferComplete(struct libusb_transfer *transfer) {
         fprintf(stderr, "[USB] Endpoint stalled; deferring halt recovery to the main loop\n");
         stream->onTransferStalled(transfer);
         return;
+    } else if (transfer->status == LIBUSB_TRANSFER_TIMED_OUT) {
+        // Finite bulk transfer timeout keeps shutdown responsive if no data is
+        // arriving; deliver any partial payload and resubmit without counting as
+        // a transport error.
+        if (transfer->actual_length > 0) {
+            stream->resetConsecutiveTransferErrors();
+            stream->onFrameData(transfer);
+        }
     } else {
-        // Transient error during capture (e.g. HDMI sync loss, mode change, timeout, overflow)
-        int errorCount = stream->noteTransferError();
+        // Transient error during capture (e.g. HDMI sync loss, mode change, overflow)
+        int consecutive = 0;
+        int errorCount = stream->noteTransferError(consecutive);
         if (errorCount <= 10 || (errorCount % 100) == 0) {
-            fprintf(stderr, "[USB] Transfer non-fatal warning: status %d (count: %d)\n", transfer->status, errorCount);
+            fprintf(stderr, "[USB] Transfer non-fatal warning: status %d (count: %d, consecutive: %d)\n",
+                    transfer->status, errorCount, consecutive);
+        }
+        if (consecutive >= libusb::UsbStream::MAX_CONSECUTIVE_TRANSFER_ERRORS) {
+            fprintf(stderr, "[USB] Aborting after %d consecutive non-fatal transfer errors (last status: %d)\n",
+                    consecutive, transfer->status);
+            stream->signalError("USB capture failed after repeated transfer errors");
+            return;
         }
     }
 
@@ -69,6 +86,7 @@ static void usbTransferComplete(struct libusb_transfer *transfer) {
 namespace libusb {
     static const int LGX_DATA_FRAME_LEN = 0x1FC000;
     static constexpr int PIPELINE_DEPTH = 7;
+    static constexpr unsigned int BULK_TRANSFER_TIMEOUT_MS = 1000;
 
     static const char *usbSpeedName(int speed) {
         switch (speed) {
@@ -82,15 +100,14 @@ namespace libusb {
     }
 
     UsbStream::UsbStream() : _dev{nullptr}, _onFrameDataCallback{} {
-        if (libusb_init(nullptr) != 0) {
+        if (libusb_init(&_usbCtx) != 0) {
             // CV-06: a failed libusb_init must not be silently ignored; the
             // device simply stays unavailable and deviceAvailable() reports it.
+            _usbCtx = nullptr;
             fprintf(stderr, "libusb_init failed - no CV710 device will be available\n");
         } else {
-            _libusbInited = true;
-
             libusb_device **list = nullptr;
-            ssize_t count = libusb_get_device_list(nullptr, &list);
+            ssize_t count = libusb_get_device_list(_usbCtx, &list);
 
             for (ssize_t idx = 0; idx < count; ++idx) {
                 libusb_device *device = list[idx];
@@ -115,16 +132,21 @@ namespace libusb {
                 }
             }
 
-            libusb_free_device_list(list, (int) count);
+            if (count >= 0 && list != nullptr) {
+                libusb_free_device_list(list, 1);
+            }
         }
         _frameBuffer = new uint8_t[LGX_DATA_FRAME_LEN * PIPELINE_DEPTH];
 
         if (const char *rec = getenv("LGX_RECORD")) {
             const char *mb = getenv("LGX_RECORD_MB");
             _recordPath = rec;
-            _recordCap = (size_t)(mb ? atoi(mb) : 256) << 20;
-            _record.reserve(_recordCap);
-            printf("Recording raw EP83 stream to %s (%zu MB)\n", rec, _recordCap >> 20);
+            int mbVal = mb ? atoi(mb) : 256;
+            if (mbVal > 0) {
+                _recordCap = static_cast<size_t>(mbVal) << 20;
+                _record.reserve(_recordCap);
+                printf("Recording raw EP83 stream to %s (%zu MB)\n", rec, _recordCap >> 20);
+            }
         }
     }
 
@@ -135,9 +157,9 @@ namespace libusb {
         shutdownStream();
         delete[] _frameBuffer;
         _frameBuffer = nullptr;
-        if (_libusbInited) {
-            libusb_exit(nullptr);
-            _libusbInited = false;
+        if (_usbCtx != nullptr) {
+            libusb_exit(_usbCtx);
+            _usbCtx = nullptr;
         }
     }
 
@@ -156,7 +178,10 @@ namespace libusb {
     }
 
     void UsbStream::streamSetupCommands(lgx2::DeviceType) {
-        _dev = libusb_open_device_with_vid_pid(nullptr, 0x07ca, 0x0710);
+        if (_usbCtx == nullptr) {
+            throw std::runtime_error("libusb is not initialised");
+        }
+        _dev = libusb_open_device_with_vid_pid(_usbCtx, 0x07ca, 0x0710);
         if (_dev == nullptr) {
             throw std::runtime_error(
                     "Failed to open CV710 - is it connected? Run lsusb to check and ensure you have installed the udev rules (and restarted udev if necessary!)");
@@ -315,7 +340,7 @@ namespace libusb {
     }
 
     int UsbStream::sendI2cRead(uint8_t slave7Bit, uint8_t reg, uint8_t *data, uint8_t len) {
-        if (!_dev) return -1;
+        if (!_dev || !data || len == 0) return -1;
         uint8_t cmd[5];
         cmd[0] = 0x02; // I2C read command
         cmd[1] = slave7Bit;
@@ -328,12 +353,47 @@ namespace libusb {
         int rc = libusb_bulk_transfer(_dev, LIBUSB_ENDPOINT_OUT | 0x01, cmd, sizeof(cmd), &actual, 500);
         if (rc != 0 || actual != sizeof(cmd)) return -1;
         rc = libusb_bulk_transfer(_dev, LIBUSB_ENDPOINT_IN | 0x01, data, len, &actual, 500);
-        if (rc != 0) return -1;
+        if (rc != 0) {
+            if (rc == LIBUSB_ERROR_TIMEOUT || rc == LIBUSB_ERROR_OVERFLOW) {
+                // Drain any delayed/residual EP1 IN reply so the next I2C read
+                // does not consume stale bytes from this timed-out request.
+                uint8_t drain[64];
+                int drainActual = 0;
+                for (int attempt = 0; attempt < 4; ++attempt) {
+                    int drc = libusb_bulk_transfer(_dev, LIBUSB_ENDPOINT_IN | 0x01,
+                                                   drain, sizeof(drain), &drainActual, 10);
+                    if (drc != 0 || drainActual == 0) break;
+                }
+            }
+            return -1;
+        }
         return actual;
     }
 
     void UsbStream::queryVideoSignalStatus() {
-        if (!_dev) return;
+        // Never block the SDL/UI thread (e.g. P hotkey) behind the control worker
+        // or perform synchronous USB I2C while the control worker is running.
+        if (_controlRunning.load(std::memory_order_acquire) &&
+            std::this_thread::get_id() != _controlThreadId.load(std::memory_order_acquire)) {
+            lgx2::VideoSignalInfo cached = getVideoSignalInfo();
+            if (cached.valid) {
+                printf("[ADV7604] Status (cached): Lock: %s | Active: %ux%u%s @ %.2f Hz | Audio: %u Hz (%s)\n",
+                       cached.locked ? "YES" : "NO",
+                       cached.activeWidth,
+                       cached.interlaced ? cached.activeHeight * 2 : cached.activeHeight,
+                       cached.interlaced ? "i" : "p",
+                       cached.measuredFps,
+                       cached.audioSampleRate,
+                       cached.audioLocked ? "Locked" : "Unlocked");
+            } else {
+                printf("[ADV7604] Status (cached): pending initial poll\n");
+            }
+            fflush(stdout);
+            return;
+        }
+
+        std::unique_lock<std::mutex> statusLock(_statusQueryMutex, std::try_to_lock);
+        if (!statusLock.owns_lock() || !_dev) return;
 
         // ------------------------------------------------------------------
         // ADV7604 register map (verified against drivers/media/i2c/adv7604.c):
@@ -347,7 +407,12 @@ namespace libusb {
         // bit taken from the audio-PLL status.
         // ------------------------------------------------------------------
 
-        auto rd = [this](uint8_t addr, uint8_t reg, uint8_t *buf, uint8_t len) {
+        auto stopRequested = [this]() {
+            return _controlStop.load(std::memory_order_acquire) || isShuttingDown();
+        };
+
+        auto rd = [this, &stopRequested](uint8_t addr, uint8_t reg, uint8_t *buf, uint8_t len) {
+            if (stopRequested()) return 1;
             return sendI2cRead(addr, reg, buf, len) == static_cast<int>(len) ? 0 : 1;
         };
 
@@ -364,6 +429,8 @@ namespace libusb {
             (coreFailures += rd(0x34, 0x07, widthBytes, 2)) == 0) {
             coreFailures += rd(0x34, 0x09, heightBytes, 2);
         }
+
+        if (stopRequested()) return;
 
         if (coreFailures > 0) {
             _statusQueryFailures++;
@@ -406,32 +473,49 @@ namespace libusb {
         uint16_t stdiLcf = 0;
 
         (void)rd(0x20, 0x6F, &cableByte, 1);
+        if (stopRequested()) return;
         (void)rd(0x20, 0x01, &vidStd, 1);
+        if (stopRequested()) return;
 
         if (tmdsLocked) {
             haveTimings = true;
             haveTimings &= rd(0x34, 0x20, porches + 0, 2) == 0;
+            if (stopRequested()) return;
             haveTimings &= rd(0x34, 0x22, porches + 2, 2) == 0;
+            if (stopRequested()) return;
             haveTimings &= rd(0x34, 0x24, porches + 4, 2) == 0;
+            if (stopRequested()) return;
             haveTimings &= rd(0x34, 0x2A, porches + 6, 2) == 0;
+            if (stopRequested()) return;
             haveTimings &= rd(0x34, 0x2E, porches + 8, 2) == 0;
+            if (stopRequested()) return;
             haveTimings &= rd(0x34, 0x32, porches + 10, 2) == 0;
+            if (stopRequested()) return;
             (void)rd(0x34, 0x05, &hdmiMode, 1);
+            if (stopRequested()) return;
             (void)rd(0x34, 0x06, &pixelClkMhz, 1);
+            if (stopRequested()) return;
             (void)rd(0x34, 0x3B, &pixelClkFrac, 1);
+            if (stopRequested()) return;
             if (rd(0x34, 0x0B, field1Bytes, 2) == 0) {
                 deepColor = field1Bytes[0];
             }
+            if (stopRequested()) return;
             (void)rd(0x34, 0x53, &csByte, 1);
+            if (stopRequested()) return;
             (void)rd(0x34, 0x04, &audioStatus, 1);
+            if (stopRequested()) return;
             (void)rd(0x34, 0x18, &audFreqByte, 1);
+            if (stopRequested()) return;
             (void)rd(0x20, 0x60, &ioPresence, 1); // IO 0x60: infoframe-present flags
+            if (stopRequested()) return;
 
             // CV-24: STDI (Standard Identification) telemetry.
             uint8_t stdiBlBytes[2] = {0, 0};
             uint8_t stdiLcfBytes[2] = {0, 0};
             haveStdi = rd(0x22, 0xB1, stdiBlBytes, 2) == 0 &&
                        rd(0x22, 0xB3, stdiLcfBytes, 2) == 0;
+            if (stopRequested()) return;
             stdiBl = ((static_cast<uint16_t>(stdiBlBytes[0]) << 8) | stdiBlBytes[1]) & 0x3FFF;
             stdiLcf = ((static_cast<uint16_t>(stdiLcfBytes[0]) << 8) | stdiLcfBytes[1]) & 0x07FF;
             if (!haveStdi || stdiLcf < 239) {
@@ -477,7 +561,13 @@ namespace libusb {
         // hdmi_audio_infoframe_unpack: payload byte 1 bits 4:2 = sample rate.
         // If the infoframe is absent or unreadable we keep the last known-good
         // rate rather than inventing one.
-        uint32_t audRate = _lastSignalInfo.audioSampleRate;
+        uint32_t audRate = 48000;
+        float fps = 60.0f;
+        {
+            std::lock_guard<std::mutex> lock(_signalMutex);
+            audRate = _lastSignalInfo.audioSampleRate;
+            fps = _lastSignalInfo.measuredFps;
+        }
         switch (audRate) {
             case 32000: case 44100: case 48000: case 88200:
             case 96000: case 176400: case 192000: break;
@@ -487,9 +577,12 @@ namespace libusb {
             uint8_t aifHead[3] = {0, 0, 0};
             if (rd(0x3e, 0xE3, aifHead, 3) == 0 &&
                 aifHead[0] == 0x84 && aifHead[1] == 0x01 && aifHead[2] == 0x0A) {
-                uint8_t aifPayload[2] = {0, 0};
-                if (rd(0x3e, 0x1C, aifPayload, 2) == 0) {
-                    switch ((aifPayload[1] >> 2) & 0x07) {
+                // ADV7604 payload window: 0x1C = checksum, 0x1D = DB1
+                // (channels/coding type), 0x1E = DB2 (sample size + rate
+                // code in bits 4:2, per hdmi_audio_infoframe_unpack).
+                uint8_t aifPayload[3] = {0, 0, 0};
+                if (rd(0x3e, 0x1C, aifPayload, 3) == 0) {
+                    switch ((aifPayload[2] >> 2) & 0x07) {
                         case 1: audRate = 32000; break;
                         case 2: audRate = 44100; break;
                         case 3: audRate = 48000; break;
@@ -501,6 +594,7 @@ namespace libusb {
                     }
                 }
             }
+            if (stopRequested()) return;
         }
 
         // Colorspace: HDMI map 0x53 low nibble (Linux hdmi_color_space_txt).
@@ -516,7 +610,6 @@ namespace libusb {
         // Refresh rate from the measured pixel clock and total timings, snapped
         // to the nearest CEA/standard rate. This correctly distinguishes e.g.
         // 720p50 from 720p60 (same pixel clock, different H total).
-        float fps = _lastSignalInfo.measuredFps;
         if (haveTimings && activeWidth > 0 && activeHeight > 0) {
             auto rd16 = [&](int off, unsigned mask) -> unsigned {
                 return ((static_cast<unsigned>(porches[off]) << 8) | porches[off + 1]) & mask;
@@ -666,6 +759,15 @@ namespace libusb {
     }
 
     void UsbStream::setCvx8897Conversion(const std::string &mode) {
+        if (!mode.empty() && mode != "native" && mode != "off" &&
+            mode != "half" && mode != "auto" && mode != "reset" &&
+            cvx8897::findTable(mode) == nullptr) {
+            fprintf(stderr, "[CVX8897] Unknown mode '%s'; ignoring conversion request (see --list-cvx8897).\n",
+                    mode.c_str());
+            _cvx8897Request.clear();
+            _cvx8897Pending = false;
+            return;
+        }
         _cvx8897Request = mode;
         _cvx8897Pending = !mode.empty() && mode != "native" && mode != "off";
         if (_cvx8897Pending) {
@@ -882,8 +984,8 @@ namespace libusb {
         if (!pca9539SetGpio(0, 4, false, true)) return false;
         if (!sleepInterruptible(1000)) return false;
 
-        cvx8897SetAllOutputModeBits(!converted);
-        pca9539SetGpio(0, 3, false, converted);
+        if (!cvx8897SetAllOutputModeBits(!converted)) return false;
+        if (!pca9539SetGpio(0, 3, false, converted)) return false;
         return true;
     }
 
@@ -921,6 +1023,9 @@ namespace libusb {
     }
 
     void UsbStream::queueFrameRead(std::function<void(uint8_t *, uint32_t)> *onData) {
+        if (isShuttingDown() || _dev == nullptr) {
+            return;
+        }
         _onFrameDataCallback = onData;
 
         // Allocate all PIPELINE_DEPTH bulk transfers immediately (CV-07: only
@@ -939,9 +1044,12 @@ namespace libusb {
         // automatic VID_STD alignment happen off the frame/display thread.
         _controlStop.store(false, std::memory_order_release);
         _controlThread = std::thread(&UsbStream::controlLoop, this);
+        _controlThreadId.store(_controlThread.get_id(), std::memory_order_release);
+        _controlRunning.store(true, std::memory_order_release);
     }
 
     void UsbStream::controlLoop() {
+        _controlThreadId.store(std::this_thread::get_id(), std::memory_order_release);
         while (!_controlStop.load(std::memory_order_acquire)) {
             queryVideoSignalStatus();
             // Poll ~10x/s. The ADV7604 geometry is the authoritative width used
@@ -999,7 +1107,7 @@ namespace libusb {
                 if (++_backlogWarnings <= 10 || (_backlogWarnings % 60) == 0) {
                     printf("[USB] Backlog: oldest queued transfer is %lld ms old (high-water %d)\n",
                            static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(age).count()),
-                           _queueHighWater);
+                           _queueHighWater.load(std::memory_order_relaxed));
                     fflush(stdout);
                 }
             }
@@ -1015,13 +1123,17 @@ namespace libusb {
     }
 
     void UsbStream::onFrameData(libusb_transfer *transfer) {
-        if (isShuttingDown()) return;
-        if (_recordCap && _record.size() + (size_t)transfer->actual_length <= _recordCap) {
-            if (_recordIndex.empty()) _recordT0 = std::chrono::steady_clock::now();
-            _record.insert(_record.end(), transfer->buffer, transfer->buffer + transfer->actual_length);
-            _recordIndex.emplace_back(
-                std::chrono::duration<double>(std::chrono::steady_clock::now() - _recordT0).count(),
-                (uint32_t)transfer->actual_length);
+        if (isShuttingDown() || transfer->actual_length <= 0) return;
+        if (_recordCap > 0) {
+            std::lock_guard<std::mutex> recLock(_recordMutex);
+            if (_recordCap > 0 &&
+                _record.size() + static_cast<size_t>(transfer->actual_length) <= _recordCap) {
+                if (_recordIndex.empty()) _recordT0 = std::chrono::steady_clock::now();
+                _record.insert(_record.end(), transfer->buffer, transfer->buffer + transfer->actual_length);
+                _recordIndex.emplace_back(
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - _recordT0).count(),
+                    static_cast<uint32_t>(transfer->actual_length));
+            }
         }
         std::lock_guard<std::mutex> lock(_queueMutex);
         if (static_cast<int>(_frameQueue.size()) >= MAX_QUEUE_DEPTH) {
@@ -1050,23 +1162,46 @@ namespace libusb {
         }
         item.data.assign(transfer->buffer, transfer->buffer + transfer->actual_length);
         item.queuedAt = std::chrono::steady_clock::now();
-        if (static_cast<int>(_frameQueue.size()) + 1 > _queueHighWater) {
-            _queueHighWater = static_cast<int>(_frameQueue.size()) + 1;
+        int newDepth = static_cast<int>(_frameQueue.size()) + 1;
+        int curHigh = _queueHighWater.load(std::memory_order_relaxed);
+        if (newDepth > curHigh) {
+            _queueHighWater.store(newDepth, std::memory_order_relaxed);
+            curHigh = newDepth;
         }
         _frameQueue.push(std::move(item));
         _queuedTransfers++;
         _queueCv.notify_one();  // CV-17: wake the main loop immediately
         if ((_queuedTransfers % 600) == 0) {
             printf("usb: queued=%d dropped=%d qdepth=%d high-water=%d\n",
-                _queuedTransfers, _droppedTransfers, (int)_frameQueue.size(), _queueHighWater);
+                _queuedTransfers, _droppedTransfers, (int)_frameQueue.size(), curHigh);
             fflush(stdout);
         }
     }
 
     void UsbStream::readLoop() {
         struct timeval tv{0, 50000};  // 50ms timeout so loop is responsive
-        while (!isShuttingDown() || _activeTransfers.load(std::memory_order_acquire) > 0) {
-            libusb_handle_events_timeout(nullptr, &tv);
+        std::chrono::steady_clock::time_point shutdownDeadline{};
+        while (true) {
+            if (isShuttingDown()) {
+                if (_activeTransfers.load(std::memory_order_acquire) <= 0) {
+                    break;
+                }
+                const auto now = std::chrono::steady_clock::now();
+                if (shutdownDeadline == std::chrono::steady_clock::time_point{}) {
+                    // Exceeds BULK_TRANSFER_TIMEOUT_MS so normal cancels and any
+                    // timed-out transfers finish cleanly without hanging join().
+                    shutdownDeadline = now + std::chrono::milliseconds(2500);
+                } else if (now >= shutdownDeadline) {
+                    fprintf(stderr, "[USB] Shutdown timed out waiting for %d active transfer(s)\n",
+                            _activeTransfers.load(std::memory_order_acquire));
+                    break;
+                }
+            }
+            int rc = libusb_handle_events_timeout(_usbCtx, &tv);
+            if (rc < 0 && rc != LIBUSB_ERROR_INTERRUPTED) {
+                fprintf(stderr, "[USB] libusb_handle_events_timeout failed: %d\n", rc);
+                break;
+            }
         }
     }
 
@@ -1080,6 +1215,19 @@ namespace libusb {
         if (_controlThread.joinable()) {
             _controlThread.join();
         }
+        _controlRunning.store(false, std::memory_order_release);
+
+        // Guard _shuttingDown and libusb_cancel_transfer together under
+        // _transferMutex BEFORE idling FPGA/DMA so submitTransfer() cannot
+        // launch a new URB after the cancel loop (shutdown TOCTOU).
+        {
+            std::lock_guard<std::mutex> lock(_transferMutex);
+            _shuttingDown.store(true, std::memory_order_release);
+            for (auto *transfer : _transfers) {
+                libusb_cancel_transfer(transfer);
+            }
+        }
+        _queueCv.notify_all();  // CV-17: release any main-loop wait
 
         // Mirror vendor AVSC877Device::StopStreaming -> Device::StopStream -> CLFE3::SetIdleMode
         //
@@ -1094,12 +1242,6 @@ namespace libusb {
             setFpgaIdle();
             sendResetStreamDma();
         }
-        _shuttingDown.store(true, std::memory_order_release);
-        _queueCv.notify_all();  // CV-17: release any main-loop wait
-
-        for (auto *transfer : _transfers) {
-            libusb_cancel_transfer(transfer);
-        }
 
         if (_readThread.joinable()) {
             _readThread.join();
@@ -1108,22 +1250,34 @@ namespace libusb {
         {
             std::lock_guard<std::mutex> lock(_stallMutex);
             _stalledTransfers.clear(); // parked transfers are part of _transfers
+            _stallPending.store(false, std::memory_order_release);
         }
-        for (auto *transfer : _transfers) {
-            libusb_free_transfer(transfer);
+        if (_activeTransfers.load(std::memory_order_acquire) == 0) {
+            for (auto *transfer : _transfers) {
+                libusb_free_transfer(transfer);
+            }
+        } else {
+            fprintf(stderr, "[USB] Skipping free of transfers with %d still active\n",
+                    _activeTransfers.load(std::memory_order_acquire));
         }
         _transfers.clear();
 
-        if (!_recordPath.empty() && !_record.empty()) {
-            if (FILE *fp = fopen(_recordPath.c_str(), "wb")) {
-                fwrite(_record.data(), 1, _record.size(), fp);
-                fclose(fp);
+        {
+            std::lock_guard<std::mutex> recLock(_recordMutex);
+            if (!_recordPath.empty() && !_record.empty()) {
+                if (FILE *fp = fopen(_recordPath.c_str(), "wb")) {
+                    fwrite(_record.data(), 1, _record.size(), fp);
+                    fclose(fp);
+                }
+                if (FILE *fp = fopen((_recordPath + ".idx").c_str(), "w")) {
+                    for (auto &e : _recordIndex) fprintf(fp, "%.6f %u\n", e.first, e.second);
+                    fclose(fp);
+                }
+                printf("Recorded %zu bytes (%zu transfers) to %s\n", _record.size(), _recordIndex.size(), _recordPath.c_str());
+                _record.clear();
+                _recordIndex.clear();
+                _recordCap = 0;
             }
-            if (FILE *fp = fopen((_recordPath + ".idx").c_str(), "w")) {
-                for (auto &e : _recordIndex) fprintf(fp, "%.6f %u\n", e.first, e.second);
-                fclose(fp);
-            }
-            printf("Recorded %zu bytes (%zu transfers) to %s\n", _record.size(), _recordIndex.size(), _recordPath.c_str());
         }
 
         if (_dev) {
@@ -1143,35 +1297,46 @@ namespace libusb {
     }
 
     void UsbStream::submitTransfer(libusb_transfer *transfer) {
-        if (!isShuttingDown() && _dev != nullptr) {
+        bool shouldSignalError = false;
+        const char *errMessage = "USB pipeline stalled: no transfers remain active and resubmission failed";
+        {
+            std::lock_guard<std::mutex> lock(_transferMutex);
+            if (_shuttingDown.load(std::memory_order_acquire) || _dev == nullptr) {
+                return;
+            }
             // Count the transfer as active BEFORE submitting: the completion
             // callback runs on the libusb event thread and may decrement before
             // this thread would otherwise get to increment (stall-recovery
             // resubmits come from the main thread), driving the counter negative.
-            _activeTransfers.fetch_add(1, std::memory_order_relaxed);
+            _activeTransfers.fetch_add(1, std::memory_order_acq_rel);
             int rc = libusb_submit_transfer(transfer);
             if (rc == 0) {
                 _submitFailures.store(0, std::memory_order_relaxed);
-            } else {
-                _activeTransfers.fetch_sub(1, std::memory_order_relaxed);
-                if (!isShuttingDown()) {
-                    int failures = _submitFailures.fetch_add(1, std::memory_order_relaxed) + 1;
-                    fprintf(stderr, "[USB] libusb_submit_transfer failed: %d (consecutive: %d)\n", rc, failures);
-                    // CV-08: a submission failure that empties the pipeline must be
-                    // escalated instead of silently degrading to a dead preview.
-                    if (_activeTransfers.load(std::memory_order_relaxed) == 0) {
-                        signalError("USB pipeline stalled: no transfers remain active and resubmission failed");
-                    }
+                return;
+            }
+            _activeTransfers.fetch_sub(1, std::memory_order_acq_rel);
+            if (!_shuttingDown.load(std::memory_order_acquire)) {
+                int failures = _submitFailures.fetch_add(1, std::memory_order_relaxed) + 1;
+                fprintf(stderr, "[USB] libusb_submit_transfer failed: %d (consecutive: %d)\n", rc, failures);
+                // CV-08: a submission failure that empties the pipeline (or
+                // reports disconnect) must be escalated instead of silently
+                // degrading to a dead preview.
+                if (rc == LIBUSB_ERROR_NO_DEVICE) {
+                    errMessage = "USB capture device was disconnected";
+                    shouldSignalError = true;
+                } else if (_activeTransfers.load(std::memory_order_acquire) == 0) {
+                    shouldSignalError = true;
                 }
             }
+        }
+        if (shouldSignalError) {
+            signalError(errMessage);
         }
     }
 
     void UsbStream::onTransferStalled(libusb_transfer *transfer) {
-        {
-            std::lock_guard<std::mutex> lock(_stallMutex);
-            _stalledTransfers.push_back(transfer);
-        }
+        std::lock_guard<std::mutex> lock(_stallMutex);
+        _stalledTransfers.push_back(transfer);
         _stallPending.store(true, std::memory_order_release);
     }
 
@@ -1184,12 +1349,12 @@ namespace libusb {
         // recovery has actually succeeded.
         int rc = libusb_clear_halt(_dev, LIBUSB_ENDPOINT_IN | 0x03);
         if (rc == LIBUSB_SUCCESS) {
-            _stallPending.store(false, std::memory_order_release);
             _stallRecoveryAttempts = 0;
             std::vector<libusb_transfer *> parked;
             {
                 std::lock_guard<std::mutex> lock(_stallMutex);
                 parked.swap(_stalledTransfers);
+                _stallPending.store(false, std::memory_order_release);
             }
             if (!parked.empty()) {
                 printf("[USB] Endpoint recovered from stall; resubmitting %zu transfer(s)\n", parked.size());
@@ -1201,15 +1366,30 @@ namespace libusb {
             return;
         }
 
+        if (rc == LIBUSB_ERROR_NO_DEVICE) {
+            {
+                std::lock_guard<std::mutex> lock(_stallMutex);
+                _stallPending.store(false, std::memory_order_release);
+            }
+            _stallRecoveryAttempts = 0;
+            fprintf(stderr, "[USB] Device disconnected during stall recovery\n");
+            signalError("USB capture device was disconnected");
+            return;
+        }
+
         if (++_stallRecoveryAttempts >= MAX_STALL_RECOVERY_ATTEMPTS) {
-            _stallPending.store(false, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> lock(_stallMutex);
+                _stallPending.store(false, std::memory_order_release);
+            }
             _stallRecoveryAttempts = 0;
             fprintf(stderr, "[USB] clear_halt failed repeatedly (rc=%d)\n", rc);
             signalError("USB endpoint stalled and clear_halt keeps failing");
         }
     }
 
-    int UsbStream::noteTransferError() {
+    int UsbStream::noteTransferError(int &consecutiveOut) {
+        consecutiveOut = _consecutiveTransferErrors.fetch_add(1, std::memory_order_relaxed) + 1;
         return _transferErrorCount.fetch_add(1, std::memory_order_relaxed) + 1;
     }
 
@@ -1229,13 +1409,26 @@ namespace libusb {
         // CV-07: called only from queueFrameRead() on the main thread, before
         // _readThread exists - the transfer vector is never mutated from a
         // completion callback.
+        std::vector<libusb_transfer *> allocated;
+        allocated.reserve(PIPELINE_DEPTH);
         for (int s = 0; s < PIPELINE_DEPTH; s++) {
             libusb_transfer *transfer = libusb_alloc_transfer(0);
+            if (!transfer) {
+                for (libusb_transfer *t : allocated) {
+                    libusb_free_transfer(t);
+                }
+                fprintf(stderr, "[USB] libusb_alloc_transfer failed at slot %d/%d\n", s, PIPELINE_DEPTH);
+                throw std::runtime_error("Failed to allocate USB bulk transfer");
+            }
             libusb_fill_bulk_transfer(transfer, _dev, LIBUSB_ENDPOINT_IN | 0x03,
                                       _frameBuffer + (size_t)s * LGX_DATA_FRAME_LEN,
                                       LGX_DATA_FRAME_LEN,
-                                      usbTransferComplete, this, 0);
-            _transfers.push_back(transfer);
+                                      usbTransferComplete, this, BULK_TRANSFER_TIMEOUT_MS);
+            allocated.push_back(transfer);
+        }
+
+        _transfers = std::move(allocated);
+        for (libusb_transfer *transfer : _transfers) {
             submitTransfer(transfer);
         }
     }

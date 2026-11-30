@@ -3,20 +3,20 @@
 #include "OptionParser.h"
 #include "cvx8897/cvx8897_convert.h"
 
-lgx2::VideoOutput *app::OptionParser::videoOutput() {
-    return _videoOutput;
+std::unique_ptr<lgx2::VideoOutput> app::OptionParser::takeVideoOutput() {
+    return std::move(_videoOutput);
 }
 
-lgx2::AudioOutput *app::OptionParser::audioOutput() {
-    return _audioOutput;
+std::unique_ptr<lgx2::AudioOutput> app::OptionParser::takeAudioOutput() {
+    return std::move(_audioOutput);
 }
 
-lgx2::Logger *app::OptionParser::logger() {
-    return _logger;
+std::unique_ptr<lgx2::Logger> app::OptionParser::takeLogger() {
+    return std::move(_logger);
 }
 
-lgx2::Stream *app::OptionParser::stream() {
-    return _stream;
+std::unique_ptr<lgx2::Stream> app::OptionParser::takeStream() {
+    return std::move(_stream);
 }
 
 lgx2::DeviceType app::OptionParser::deviceType() {
@@ -30,8 +30,8 @@ lgx2::VideoScale app::OptionParser::scale() {
 bool app::OptionParser::process(int argc, char **argv) {
     for(;;)
     {
-        // CV-15/fast-start: long aliases so the trimmed bootstrap can be
-        // selected explicitly. Default is the full capture.
+        // CV-15/fast-start: trimmed bootstrap is the default (_fastBootstrap = true);
+        // --full-bootstrap (-B) selects the complete capture replay.
         static struct option longOptions[] = {
             {"fast-start",         no_argument,       0, 'b'},
             {"full-bootstrap",     no_argument,       0, 'B'},
@@ -43,36 +43,32 @@ bool app::OptionParser::process(int argc, char **argv) {
             {"list-cvx8897",       no_argument,       0, 1005},
             {0, 0, 0, 0}
         };
-        switch(getopt_long(argc, argv, "vVd:hsgfS:c:i:bB", longOptions, nullptr))
+        int opt = getopt_long(argc, argv, "vVd:hsgfS:c:i:bB", longOptions, nullptr);
+        switch (opt)
         {
 #ifndef __MINGW32__
 #ifndef __APPLE__
             case 'd':
                 std::cout << "Attempting to output to V4L2Loopback device: " << optarg << std::endl;
-                delete _videoOutput;
-                _videoOutput = new v4l::V4LFrameOutput(optarg);
+                _videoOutput = std::make_unique<v4l::V4LFrameOutput>(optarg);
                 _v4l2Output = true;
                 continue;
 #endif
 #endif
             case 'f':
                 std::cout << "Using fake USB stream - reading data from 'dump.bin'" << std::endl;
-                delete _stream;
-                _stream = new FakeUsbStream();
+                _stream = std::make_unique<FakeUsbStream>();
                 continue;
             case 'v':
                 std::cout <<"Logging diagnostics information at end of execution" << std::endl;
-                delete _logger;
-                _logger = new ChronoLogger(true);
+                _logger = std::make_unique<ChronoLogger>(true);
                 continue;
             case 'V':
                 std::cout <<"Logging diagnostics information - with output during execution " << std::endl;
-                delete _logger;
-                _logger = new ChronoLogger(false);
+                _logger = std::make_unique<ChronoLogger>(false);
                 continue;
             case 's':
-                delete _videoOutput;
-                _videoOutput = new NullVideoOutput();
+                _videoOutput = std::make_unique<NullVideoOutput>();
                 _v4l2Output = false;
                 continue;
             case 'b':
@@ -85,8 +81,7 @@ bool app::OptionParser::process(int argc, char **argv) {
                 std::cout << "Using full bootstrap (complete capture replay)" << std::endl;
                 continue;
             case 'g':
-                delete _audioOutput;
-                _audioOutput = new NullAudioOutput();
+                _audioOutput = std::make_unique<NullAudioOutput>();
                 continue;
             case 'c':
                 _colorspace = optarg;
@@ -126,10 +121,21 @@ bool app::OptionParser::process(int argc, char **argv) {
                 _aspect = optarg;
                 std::cout << "Setting aspect-ratio handling to: " << _aspect << std::endl;
                 continue;
-            case 1004:
-                _cvx8897Conversion = optarg;
+            case 1004: {
+                std::string mode = optarg ? optarg : "";
+                if (!mode.empty() && mode != "native" && mode != "off" &&
+                    mode != "half" && mode != "auto" && mode != "reset" &&
+                    cvx8897::findTable(mode) == nullptr) {
+                    std::cerr << "Error: unknown CVX8897 conversion mode '" << mode
+                              << "'. Use --list-cvx8897 to see valid modes." << std::endl;
+                    _exitCode = 1;
+                    cleanup();
+                    return false;
+                }
+                _cvx8897Conversion = std::move(mode);
                 std::cout << "Requesting CVX8897 frame-rate conversion: " << _cvx8897Conversion << std::endl;
                 continue;
+            }
             case 1005:
                 std::cout << "CVX8897 frame-rate conversion modes:\n"
                              "  native (default)  leave the converter untouched\n"
@@ -141,7 +147,9 @@ bool app::OptionParser::process(int argc, char **argv) {
                 cleanup();
                 return false;
             case 'h':
-            default :
+            case '?':
+            default: {
+                _exitCode = (opt == 'h') ? 0 : 1;
                 std::cout << argv[0] <<
                     " usage:\n"
                     "\t-h\tPrint this usage message\n"
@@ -156,7 +164,7 @@ bool app::OptionParser::process(int argc, char **argv) {
                     "\t-g Output video only\n"
                     "\t-f Use a fake USB stream containing unprocessed frames from a dump.bin file\n"
                     "\t-S SCALE\tSpecify the output scaling (1, 2, 4)\n"
-                    "\t-c COLORSPACE\tSpecify initial colorspace (auto, bt709, bt709full, bt601, bt601full, uyvy, yuy2)\n"
+                    "\t-c COLOR\tSpecify initial colorspace (auto, bt709, bt709full, bt601, bt601full, uyvy, yuy2)\n"
                     "\t-i INPUT\tSpecify initial video input source (hdmi)\n"
                     "\t-b, --fast-start\tUse the trimmed bootstrap (default; same final register state)\n"
                     "\t-B, --full-bootstrap\tForce the full capture replay (slow: ~7100 transfers)\n"
@@ -168,6 +176,7 @@ bool app::OptionParser::process(int argc, char **argv) {
                     "\t--list-cvx8897\tList the CVX8897 conversion mode names and exit\n";
                 cleanup();
                 return false;
+            }
             case -1:
                 break;
         }
@@ -179,12 +188,8 @@ bool app::OptionParser::process(int argc, char **argv) {
 }
 
 void app::OptionParser::cleanup() {
-    delete _videoOutput;
-    _videoOutput = nullptr;
-    delete _audioOutput;
-    _audioOutput = nullptr;
-    delete _logger;
-    _logger = nullptr;
-    delete _stream;
-    _stream = nullptr;
+    _videoOutput.reset();
+    _audioOutput.reset();
+    _logger.reset();
+    _stream.reset();
 }

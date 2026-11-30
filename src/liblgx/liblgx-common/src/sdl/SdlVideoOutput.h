@@ -5,7 +5,9 @@
 #include "SdlTextRenderer.h"
 #include <SDL3/SDL.h>
 #include <chrono>
+#include <memory>
 #include <string>
+#include <vector>
 
 namespace sdl {
 
@@ -68,18 +70,13 @@ namespace sdl {
         void renderDiagnosticHud(uint8_t alpha);
         void renderToast(uint8_t alpha);
         void updateTextureFormat();
-        void loadSplashBitmaps();
         void loadFont();
+        void noteTextureUpdateError();
         void convertYuy2ToRgba(const uint32_t *src, uint32_t *dst, int srcWidth, int dstWidth, int dstHeight, int step);
 
         SDL_Window *_window{nullptr};
         SDL_Renderer *_renderer{nullptr};
         SDL_Texture *_texture{nullptr};
-        // Vendor standby overlays; index 0 = no signal, 1 = out of range
-        // (matches the official driver package bitmaps). The package also
-        // ships hdcp-/content-protection bitmaps, but nothing polls the
-        // ADV7604 HDCP map yet, so they are not loaded.
-        SDL_Texture *_splashTextures[2]{nullptr, nullptr};
         SdlTextRenderer _textRenderer;
         lgx2::VideoScale _targetScale{lgx2::VideoScale::Full};
 
@@ -88,6 +85,8 @@ namespace sdl {
         AspectMode _aspectMode{AspectMode::Stretch};  // CV-24
         uint32_t *_rgbaBuffer{nullptr};
         size_t _rgbaCapacity{0};
+        std::vector<uint32_t> _yuy2ScaledBuffer;
+        uint32_t _textureErrorCount{0};
         int _srcWidth{1920};
         int _srcHeight{1080};
         int _texWidth{1920};
@@ -119,6 +118,9 @@ namespace sdl {
         std::string _toastText{};
 
         lgx2::DisplayMetrics _metrics{};
+
+        struct RowWorkerPool;
+        std::unique_ptr<RowWorkerPool> _rowWorkerPool;
     };
 }
 

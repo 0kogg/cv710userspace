@@ -10,6 +10,10 @@
 #include <vector>
 #include <string>
 #include <algorithm>
+#include <condition_variable>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <thread>
 
 #if defined(__x86_64__) || defined(__i386__)
@@ -51,11 +55,6 @@ namespace sdl {
                 return fullRange ? ColorspaceMode::BT601_Full : ColorspaceMode::BT601_Limited;
             }
             return fullRange ? ColorspaceMode::BT709_Full : ColorspaceMode::BT709_Limited;
-        }
-
-        bool aviIsRgb(uint8_t code) {
-            code &= 0x0F;
-            return code == 0x0 || code == 0x1;
         }
 
         const char *autoColorspaceSourceLabel(uint8_t code) {
@@ -170,6 +169,109 @@ namespace sdl {
         return AspectMode::Stretch;
     }
 
+    struct SdlVideoOutput::RowWorkerPool {
+        explicit RowWorkerPool(int numWorkers) : _numWorkers(numWorkers) {
+            _workers.reserve(static_cast<size_t>(numWorkers));
+            try {
+                for (int i = 0; i < numWorkers; ++i) {
+                    _workers.emplace_back([this, i]() { workerLoop(i); });
+                }
+            } catch (...) {
+                shutdown();
+                throw;
+            }
+        }
+
+        ~RowWorkerPool() {
+            shutdown();
+        }
+
+        void shutdown() {
+            {
+                std::lock_guard<std::mutex> lock(_mutex);
+                _stop = true;
+                ++_generation;
+            }
+            _cv.notify_all();
+            for (auto &w : _workers) {
+                if (w.joinable()) {
+                    w.join();
+                }
+            }
+        }
+
+        void run(int dstHeight, const std::function<void(int, int)> &fn) {
+            const int totalThreads = _numWorkers + 1;
+            const int rowsPerThread = dstHeight / totalThreads;
+            {
+                std::lock_guard<std::mutex> lock(_mutex);
+                _fn = &fn;
+                _dstHeight = dstHeight;
+                _rowsPerThread = rowsPerThread;
+                _remaining = _numWorkers;
+                ++_generation;
+            }
+            _cv.notify_all();
+
+            struct WaitGuard {
+                RowWorkerPool &pool;
+                ~WaitGuard() {
+                    std::unique_lock<std::mutex> lock(pool._mutex);
+                    pool._doneCv.wait(lock, [&]() { return pool._remaining == 0; });
+                    pool._fn = nullptr;
+                }
+            } guard{*this};
+
+            fn(0, rowsPerThread);
+        }
+
+    private:
+        void workerLoop(int workerIdx) {
+            uint64_t seenGen = 0;
+            for (;;) {
+                const std::function<void(int, int)> *fn = nullptr;
+                int yStart = 0;
+                int yEnd = 0;
+                {
+                    std::unique_lock<std::mutex> lock(_mutex);
+                    _cv.wait(lock, [this, seenGen]() {
+                        return _stop || _generation != seenGen;
+                    });
+                    if (_stop) return;
+                    seenGen = _generation;
+                    fn = _fn;
+                    const int t = workerIdx + 1;
+                    const int totalThreads = _numWorkers + 1;
+                    yStart = t * _rowsPerThread;
+                    yEnd = (t == totalThreads - 1) ? _dstHeight : (t + 1) * _rowsPerThread;
+                }
+
+                if (fn) {
+                    (*fn)(yStart, yEnd);
+                }
+
+                {
+                    std::lock_guard<std::mutex> lock(_mutex);
+                    if (--_remaining == 0) {
+                        _doneCv.notify_one();
+                    }
+                }
+            }
+        }
+
+        int _numWorkers{0};
+        std::vector<std::thread> _workers;
+        std::mutex _mutex;
+        std::condition_variable _cv;
+        std::condition_variable _doneCv;
+        uint64_t _generation{0};
+        bool _stop{false};
+        const std::function<void(int, int)> *_fn{nullptr};
+        int _dstHeight{0};
+        int _rowsPerThread{0};
+        int _remaining{0};
+    };
+
     SdlVideoOutput::SdlVideoOutput() {
         if (!SDL_Init(SDL_INIT_VIDEO)) {
             throw std::runtime_error(SDL_GetError());
@@ -211,7 +313,6 @@ namespace sdl {
         _rgbaBuffer = new uint32_t[_rgbaCapacity];
 
         updateTextureFormat();
-        loadSplashBitmaps();
         loadFont();
         updateWindowTitle();
 
@@ -592,6 +693,31 @@ namespace sdl {
             return true;
         }
 #endif
+
+        // CV-21: one-shot bit-exact self-check of the SIMD row converter on the
+        // first SIMD-capable frame. C++17 thread-safe static initialization
+        // avoids races across threads/instances; a mismatch disables SIMD for
+        // the session rather than risking silently wrong colours (also guards
+        // the ARM64 NEON path, which cannot be validated on x86 build hosts).
+        // Guarded by simdCapable so the check only ever calls a SIMD function
+        // the CPU can actually run (x86: AVX2 absent => never call target("avx2")).
+        bool simdSelfCheckVerified() {
+#if defined(CV710_HAVE_X86_SIMD) || defined(CV710_HAVE_ARM_SIMD)
+            static const bool verified = []() {
+                const bool ok = simdSelfCheckPass();
+                if (ok) {
+                    printf("[Video] SIMD YUY2->RGBA row converter self-check passed (bit-exact vs scalar)\n");
+                } else {
+                    fprintf(stderr, "[Video] SIMD YUY2->RGBA row converter self-check FAILED - using scalar path\n");
+                }
+                fflush(stdout);
+                return ok;
+            }();
+            return verified;
+#else
+            return false;
+#endif
+        }
     }
 
     void SdlVideoOutput::convertYuy2ToRgba(const uint32_t *src, uint32_t *dst, int srcWidth, int dstWidth, int dstHeight, int step) {
@@ -649,29 +775,9 @@ namespace sdl {
         const bool simdCapable = false;
 #endif
 
-        // CV-21: one-shot bit-exact self-check of the SIMD row converter on the
-        // first SIMD-capable frame. A mismatch disables SIMD for the session
-        // rather than risking silently wrong colours (also guards the ARM64
-        // NEON path, which cannot be validated on x86 build hosts). Guarded by
-        // simdCapable so the check only ever calls a SIMD function the CPU can
-        // actually run (x86: AVX2 absent => never call the target("avx2") fn).
-        static bool simdChecked = false;
-        static bool simdVerified = false;
-        if (!simdChecked && simdCapable) {
-            simdChecked = true;
-#if defined(CV710_HAVE_X86_SIMD) || defined(CV710_HAVE_ARM_SIMD)
-            simdVerified = simdSelfCheckPass();
-            if (simdVerified) {
-                printf("[Video] SIMD YUY2->RGBA row converter self-check passed (bit-exact vs scalar)\n");
-            } else {
-                fprintf(stderr, "[Video] SIMD YUY2->RGBA row converter self-check FAILED - using scalar path\n");
-            }
-            fflush(stdout);
-#endif
-        }
-        const bool useSimdRows = simdCapable && simdVerified;
+        const bool useSimdRows = simdCapable && simdSelfCheckVerified();
 
-        auto processRows = [&](int y_start, int y_end) {
+        std::function<void(int, int)> processRows = [&](int y_start, int y_end) {
             for (int y = y_start; y < y_end; y++) {
                 const uint32_t *srcRow = src + (y * step) * srcStrideWords;
                 uint32_t *dstRow = dst + y * dstWidth;
@@ -752,21 +858,21 @@ namespace sdl {
 
         const int numThreads = std::clamp(static_cast<int>(std::thread::hardware_concurrency()), 1, 8);
         if (numThreads > 1 && dstHeight >= numThreads * 4) {
-            std::vector<std::thread> workers;
-            workers.reserve(numThreads - 1);
-            int rowsPerThread = dstHeight / numThreads;
-            for (int t = 1; t < numThreads; t++) {
-                int y_start = t * rowsPerThread;
-                int y_end = (t == numThreads - 1) ? dstHeight : (t + 1) * rowsPerThread;
-                workers.emplace_back(processRows, y_start, y_end);
+            if (!_rowWorkerPool) {
+                _rowWorkerPool = std::make_unique<RowWorkerPool>(numThreads - 1);
             }
-            processRows(0, rowsPerThread);
-            for (auto &w : workers) {
-                w.join();
-            }
+            _rowWorkerPool->run(dstHeight, processRows);
         } else {
             processRows(0, dstHeight);
         }
+    }
+
+    void SdlVideoOutput::noteTextureUpdateError() {
+        if (_textureErrorCount < 5 || (_textureErrorCount % 300) == 0) {
+            fprintf(stderr, "SDL_UpdateTexture failed: %s (count=%u)\n",
+                    SDL_GetError(), _textureErrorCount + 1);
+        }
+        _textureErrorCount++;
     }
 
     void SdlVideoOutput::videoFrameAvailable(uint32_t *image) {
@@ -774,7 +880,10 @@ namespace sdl {
     }
 
     void SdlVideoOutput::videoFrameAvailable(uint32_t *image, uint32_t width, uint32_t height) {
-        if (!image || !_renderer) return;
+        if (!image || !_renderer || width < 2 || (width & 1u) != 0 ||
+            height == 0 || width > 4096 || height > 4096) {
+            return;
+        }
         _lastFrameTime = std::chrono::steady_clock::now();
         _hasSignal = true;
         if (_firstFrameTime == std::chrono::steady_clock::time_point{}) {
@@ -817,6 +926,11 @@ namespace sdl {
             _osdTimestamp = _lastFrameTime;
         }
 
+        if (!_texture) {
+            noteTextureUpdateError();
+            return;
+        }
+
         if (static_cast<size_t>(_texWidth) * _texHeight > _rgbaCapacity) {
             delete[] _rgbaBuffer;
             _rgbaCapacity = static_cast<size_t>(_texWidth) * _texHeight;
@@ -826,7 +940,7 @@ namespace sdl {
         if (_colorspaceMode == ColorspaceMode::Direct_YUY2) {
             if (step == 1) {
                 if (!SDL_UpdateTexture(_texture, nullptr, image, width * 2)) {
-                    fprintf(stderr, "SDL_UpdateTexture failed: %s\n", SDL_GetError());
+                    noteTextureUpdateError();
                 }
                 _newFrameAvailable = true;
                 return;
@@ -837,14 +951,15 @@ namespace sdl {
             int pairsPerRow = texW / 2;
             int srcStride = width / 2;
 
-            std::vector<uint32_t> buf(pairsPerRow * texH);
+            _yuy2ScaledBuffer.resize(static_cast<size_t>(pairsPerRow) * texH);
             for (int y = 0; y < texH; y++) {
                 for (int x = 0; x < pairsPerRow; x++) {
-                    buf[y * pairsPerRow + x] = image[(y * step) * srcStride + x * step];
+                    _yuy2ScaledBuffer[static_cast<size_t>(y) * pairsPerRow + x] =
+                            image[(y * step) * srcStride + x * step];
                 }
             }
-            if (!SDL_UpdateTexture(_texture, nullptr, buf.data(), texW * 2)) {
-                fprintf(stderr, "SDL_UpdateTexture failed: %s\n", SDL_GetError());
+            if (!SDL_UpdateTexture(_texture, nullptr, _yuy2ScaledBuffer.data(), texW * 2)) {
+                noteTextureUpdateError();
             }
             _newFrameAvailable = true;
             return;
@@ -854,7 +969,7 @@ namespace sdl {
         convertYuy2ToRgba(image, _rgbaBuffer, width, _texWidth, _texHeight, step);
 
         if (!SDL_UpdateTexture(_texture, nullptr, _rgbaBuffer, _texWidth * 4)) {
-            fprintf(stderr, "SDL_UpdateTexture failed: %s\n", SDL_GetError());
+            noteTextureUpdateError();
         }
         _newFrameAvailable = true;
     }
@@ -869,9 +984,10 @@ namespace sdl {
 
         const bool *keyboardState = SDL_GetKeyboardState(nullptr);
         if (keyboardState != nullptr) {
-            if (keyboardState[SDL_SCANCODE_F]) {
+            const bool isFullscreen = (SDL_GetWindowFlags(_window) & SDL_WINDOW_FULLSCREEN) != 0;
+            if (keyboardState[SDL_SCANCODE_F] && !isFullscreen) {
                 SDL_SetWindowFullscreen(_window, true);
-            } else if (keyboardState[SDL_SCANCODE_G]) {
+            } else if (keyboardState[SDL_SCANCODE_G] && isFullscreen) {
                 SDL_SetWindowFullscreen(_window, false);
             }
 
@@ -1034,54 +1150,55 @@ namespace sdl {
                 }
             }
 
-            SDL_BlendMode prevBlend = SDL_BLENDMODE_NONE;
-            SDL_GetTextureBlendMode(_texture, &prevBlend);
-            if (videoAlpha < 255) {
-                SDL_SetTextureBlendMode(_texture, SDL_BLENDMODE_BLEND);
-            }
-            SDL_SetTextureAlphaMod(_texture, videoAlpha);
+            SDL_SetRenderDrawColor(_renderer, 0, 0, 0, 255);
+            SDL_RenderClear(_renderer);
 
-            // CV-24: aspect-ratio handling. Default is Stretch (fill the window,
-            // historical behaviour). Otherwise fit the picture into the window
-            // preserving the chosen DAR and pillarbox/letterbox the rest in black.
-            int winW = 1920, winH = 1080;
-            SDL_GetWindowSize(_window, &winW, &winH);
-            SDL_FRect videoDst{0.0f, 0.0f, static_cast<float>(winW), static_cast<float>(winH)};
-            if (_aspectMode != AspectMode::Stretch) {
-                float winAspect = (winH > 0) ? static_cast<float>(winW) / static_cast<float>(winH) : (16.0f / 9.0f);
-                float dar = 16.0f / 9.0f;
-                switch (_aspectMode) {
-                    case AspectMode::R4x3:   dar = 4.0f / 3.0f; break;
-                    case AspectMode::R16x9:  dar = 16.0f / 9.0f; break;
-                    case AspectMode::Auto:
-                    default:
-                        if (_srcHeight <= 576) {
-                            dar = 4.0f / 3.0f;  // 480p/576p classic SD anamorphic container
-                        } else {
-                            dar = (_texHeight > 0)
-                                ? static_cast<float>(_texWidth) / static_cast<float>(_texHeight)
-                                : 16.0f / 9.0f;
-                        }
-                        break;
+            if (_texture) {
+                SDL_BlendMode prevBlend = SDL_BLENDMODE_NONE;
+                SDL_GetTextureBlendMode(_texture, &prevBlend);
+                if (videoAlpha < 255) {
+                    SDL_SetTextureBlendMode(_texture, SDL_BLENDMODE_BLEND);
                 }
-                float fitW = static_cast<float>(winW), fitH = static_cast<float>(winH);
-                if (dar > winAspect) {
-                    fitH = fitW / dar;   // wider than the window: width-constrained
-                } else {
-                    fitW = fitH * dar;   // taller than the window: height-constrained
-                }
-                videoDst.x = (static_cast<float>(winW) - fitW) * 0.5f;
-                videoDst.y = (static_cast<float>(winH) - fitH) * 0.5f;
-                videoDst.w = fitW;
-                videoDst.h = fitH;
+                SDL_SetTextureAlphaMod(_texture, videoAlpha);
 
-                // Plain black bars behind the fitted picture.
-                SDL_SetRenderDrawColor(_renderer, 0, 0, 0, 255);
-                SDL_RenderFillRect(_renderer, nullptr);
-            }
-            SDL_RenderTexture(_renderer, _texture, nullptr, &videoDst);
-            if (prevBlend != SDL_BLENDMODE_BLEND) {
-                SDL_SetTextureBlendMode(_texture, prevBlend);
+                // CV-24: aspect-ratio handling. Default is Stretch (fill the window,
+                // historical behaviour). Otherwise fit the picture into the window
+                // preserving the chosen DAR and pillarbox/letterbox the rest in black.
+                int winW = 1920, winH = 1080;
+                SDL_GetWindowSize(_window, &winW, &winH);
+                SDL_FRect videoDst{0.0f, 0.0f, static_cast<float>(winW), static_cast<float>(winH)};
+                if (_aspectMode != AspectMode::Stretch) {
+                    float winAspect = (winH > 0) ? static_cast<float>(winW) / static_cast<float>(winH) : (16.0f / 9.0f);
+                    float dar = 16.0f / 9.0f;
+                    switch (_aspectMode) {
+                        case AspectMode::R4x3:   dar = 4.0f / 3.0f; break;
+                        case AspectMode::R16x9:  dar = 16.0f / 9.0f; break;
+                        case AspectMode::Auto:
+                        default:
+                            if (_srcHeight <= 576) {
+                                dar = 4.0f / 3.0f;  // 480p/576p classic SD anamorphic container
+                            } else {
+                                dar = (_texHeight > 0)
+                                    ? static_cast<float>(_texWidth) / static_cast<float>(_texHeight)
+                                    : 16.0f / 9.0f;
+                            }
+                            break;
+                    }
+                    float fitW = static_cast<float>(winW), fitH = static_cast<float>(winH);
+                    if (dar > winAspect) {
+                        fitH = fitW / dar;   // wider than the window: width-constrained
+                    } else {
+                        fitW = fitH * dar;   // taller than the window: height-constrained
+                    }
+                    videoDst.x = (static_cast<float>(winW) - fitW) * 0.5f;
+                    videoDst.y = (static_cast<float>(winH) - fitH) * 0.5f;
+                    videoDst.w = fitW;
+                    videoDst.h = fitH;
+                }
+                SDL_RenderTexture(_renderer, _texture, nullptr, &videoDst);
+                if (prevBlend != SDL_BLENDMODE_BLEND) {
+                    SDL_SetTextureBlendMode(_texture, prevBlend);
+                }
             }
 
             if (hudAlpha > 0) {
@@ -1161,8 +1278,7 @@ namespace sdl {
         snprintf(inBuf, sizeof(inBuf), "%dx%d%s  %.2fHz",
                  _srcWidth, _srcHeight, _metrics.signalInfo.interlaced ? "i" : "p", hwFps);
 
-        const char *csTag = _colorspaceUserOverride ? "Manual" :
-            (aviIsRgb(_metrics.signalInfo.aviColorspace) ? "Auto" : "Auto");
+        const char *csTag = _colorspaceUserOverride ? "Manual" : "Auto";
         snprintf(colBuf, sizeof(colBuf), "%s  %s", colorspaceShortName(_colorspaceMode), csTag);
 
         float audKhz = static_cast<float>(_metrics.signalInfo.audioSampleRate) / 1000.0f;
@@ -1193,12 +1309,14 @@ namespace sdl {
 
         const char *statusText;
         uint8_t sr, sg, sb;
-        if (_metrics.signalInfo.valid && _metrics.signalInfo.locked) {
-            statusText = "LOCKED";    sr = 46;  sg = 200; sb = 96;
+        if (_metrics.signalInfo.valid && _metrics.signalInfo.outOfRange) {
+            statusText = "OUT OF RANGE"; sr = 235; sg = 75;  sb = 65;
+        } else if (_metrics.signalInfo.valid && _metrics.signalInfo.locked) {
+            statusText = "LOCKED";       sr = 46;  sg = 200; sb = 96;
         } else if (_metrics.signalInfo.valid) {
-            statusText = "NO SIGNAL"; sr = 235; sg = 150; sb = 40;
+            statusText = "NO SIGNAL";    sr = 235; sg = 150; sb = 40;
         } else {
-            statusText = "LIVE";      sr = 0;   sg = 170; sb = 220;
+            statusText = "LIVE";         sr = 0;   sg = 170; sb = 220;
         }
         const float pillW = textW(statusText) + 18.0f;
 
@@ -1354,70 +1472,6 @@ namespace sdl {
         }
     }
 
-    void SdlVideoOutput::loadSplashBitmaps() {
-        if (!_renderer) return;
-
-        // The AVerMedia standby overlays from the official Windows/macOS
-        // driver package. Slot 0 = no signal (no TMDS lock / no cable),
-        // slot 1 = out of range (locked but the geometry cannot be captured,
-        // e.g. 4K or >2.304M-pixel PC timings). CV-27: previously only the
-        // no-signal bitmap was loaded, so an out-of-range input showed "no
-        // signal" like the official driver's first revision.
-        const char *kSplashFiles[] = {
-            "aver_custom_no_signal.bmp",
-            "aver_custom_out_of_range.bmp",
-        };
-
-        std::vector<std::string> dirs;
-        dirs.emplace_back("");        // relative to the current working directory
-        dirs.emplace_back("./");
-
-        // CV-18: the executable normally lives in build/src/cli, so walking up a
-        // few parents is what actually finds the in-tree assets/ folder. The
-        // previous list only reached two levels and missed it when run from the
-        // build directory (which is why the blue procedural fallback appeared).
-        if (const char *basePath = SDL_GetBasePath()) {
-            std::string base(basePath);
-            dirs.push_back(base);
-            for (int i = 1; i <= 4; ++i) {
-                base += "../";
-                dirs.push_back(base);
-            }
-        }
-
-        dirs.emplace_back("/usr/local/share/cv710userspace/");
-        dirs.emplace_back("/usr/share/cv710userspace/");
-
-        for (size_t i = 0; i < sizeof(kSplashFiles) / sizeof(kSplashFiles[0]); ++i) {
-            const std::string file = kSplashFiles[i];
-            for (const auto &dir : dirs) {
-                // CV-28d: try the bare name first (installed layouts keep the
-                // files directly in share/cv710userspace), then the in-tree
-                // assets/ folder. CV-27's refactor dropped the assets/ prefix,
-                // so a run from the repo root never found the bitmaps and fell
-                // back to the text splash.
-                for (const char *prefix : {"", "assets/"}) {
-                    std::string path = dir + prefix + file;
-                    SDL_Surface *surf = SDL_LoadBMP(path.c_str());
-                    if (!surf) continue;
-                    _splashTextures[i] = SDL_CreateTextureFromSurface(_renderer, surf);
-                    SDL_DestroySurface(surf);
-                    if (_splashTextures[i]) {
-                        printf("[Video] Loaded standby splash bitmap: %s\n", path.c_str());
-                        fflush(stdout);
-                        SDL_SetTextureScaleMode(_splashTextures[i], SDL_SCALEMODE_LINEAR);
-                        break;
-                    }
-                }
-                if (_splashTextures[i]) break;
-            }
-            if (!_splashTextures[i]) {
-                fprintf(stderr, "[Video] Standby splash bitmap not found: %s "
-                                "(searched CWD, executable parents, and assets/)\n", file.c_str());
-            }
-        }
-    }
-
     void SdlVideoOutput::loadFont() {
         if (!_renderer) return;
 
@@ -1435,8 +1489,7 @@ namespace sdl {
             fprintf(stderr, "[Video] CV710_FONT=%s could not be loaded; searching defaults\n", env);
         }
 
-        // Optional bundled font (assets/fonts/ui.ttf), using the same base-path
-        // walk as the standby bitmap so an in-tree assets/ folder is found.
+        // Try the bundled font relative to the executable and working directory.
         std::vector<std::string> dirs;
         dirs.emplace_back("");
         dirs.emplace_back("./");
@@ -1488,52 +1541,28 @@ namespace sdl {
         SDL_SetRenderDrawColor(_renderer, 0, 0, 0, 255);
         SDL_RenderClear(_renderer);
 
-        // The AVerMedia standby bitmap is the whole standby screen; no textual
-        // status states are overlaid. The same image is shown while initialising,
-        // while unlocked and while waiting for the first frame. CV-27: pick the
-        // vendor "no signal" vs "out of range" artwork from the measured state,
-        // mirroring the official drivers (and the kernel port's avm_signal_ok).
-        SDL_Texture *splash = nullptr;
-        if (_splashTextures[1] && _metrics.signalInfo.outOfRange) {
-            splash = _splashTextures[1];
-        } else if (_splashTextures[0]) {
-            splash = _splashTextures[0];
-        } else {
-            splash = _splashTextures[1];
-        }
-        if (splash) {
-            const float splashW = 640.0f;
-            const float splashH = 480.0f;
-            const float dstX = (static_cast<float>(winW) - splashW) / 2.0f;
-            const float dstY = (static_cast<float>(winH) - splashH) / 2.0f;
-            SDL_FRect dstRect{dstX, dstY, splashW, splashH};
-            SDL_RenderTexture(_renderer, splash, nullptr, &dstRect);
-        } else {
-            // Minimal fallback when the asset is missing: device name on black,
-            // no status text.
-            SDL_SetRenderScale(_renderer, 2.0f, 2.0f);
-            SDL_SetRenderDrawColor(_renderer, 200, 208, 220, 255);
-            SDL_RenderDebugText(_renderer,
-                                (static_cast<float>(winW) / 2.0f - 120.0f) / 2.0f,
-                                (static_cast<float>(winH) / 2.0f) / 2.0f,
-                                "AVerMedia ExtremeCap U3 (CV710)");
-        }
-
+        const char *message = _metrics.signalInfo.outOfRange
+                                  ? "HDMI mode out of range"
+                                  : "No HDMI signal";
+        const float width = std::strlen(message) * SDL_DEBUG_TEXT_FONT_CHARACTER_SIZE;
+        const float height = SDL_DEBUG_TEXT_FONT_CHARACTER_SIZE;
+        const float scale = std::min(2.0f, static_cast<float>(winW) / width);
+        SDL_SetRenderScale(_renderer, scale, scale);
+        SDL_SetRenderDrawColor(_renderer, 232, 238, 248, 255);
+        SDL_RenderDebugText(_renderer, (winW / scale - width) / 2.0f,
+                            (winH / scale - height) / 2.0f, message);
         SDL_SetRenderScale(_renderer, 1.0f, 1.0f);
     }
 
     void SdlVideoOutput::shutdownVideo() {
+        _rowWorkerPool.reset();
+
         delete[] _rgbaBuffer;
         _rgbaBuffer = nullptr;
+        _rgbaCapacity = 0;
+        std::vector<uint32_t>().swap(_yuy2ScaledBuffer);
 
         _textRenderer.destroy();
-        for (SDL_Texture *tex : _splashTextures) {
-            if (tex) {
-                SDL_DestroyTexture(tex);
-            }
-        }
-        _splashTextures[0] = nullptr;
-        _splashTextures[1] = nullptr;
         if (_texture) {
             SDL_DestroyTexture(_texture);
             _texture = nullptr;
