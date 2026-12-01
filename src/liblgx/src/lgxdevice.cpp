@@ -509,13 +509,9 @@ namespace lgx2 {
                     uint8_t b4 = t2 & 0xFF;
                     uint8_t expectedChk = (tb0 + tb1 + tb2 + tb3 - 0x3F) & 0xFF;
 
-                    // Strict C1 trailer validation:
-                    // 1. tb1 must be 0x02
-                    // 2. Hardware FPGA checksum formula MUST match b4
-                    // 3. Sequence counter must match current frame sequence
-                    // 4. Must have accumulated at least minimal valid field/frame size (>= 40,000 words)
-                    bool trailerValid = (tb1 == 0x02 && expectedChk == b4 &&
-                                         (_lastSeq < 0 || tb0 == static_cast<uint8_t>(_lastSeq)));
+                    // RECentral includes tb1 in the checksum without a fixed-value check.
+                    bool trailerValid = expectedChk == b4 &&
+                                        (_lastSeq < 0 || tb0 == static_cast<uint8_t>(_lastSeq));
 
                     // b2 bit 4 is the FPGA "HDMI clock / PLL recovering" flag
                     // (0x14 vs the locked 0x04, see PROTOCOL.md). While the clock

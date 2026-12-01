@@ -32,9 +32,9 @@ uint32_t c0Meta(uint8_t seq, uint8_t flags) {
            (static_cast<uint32_t>(tb1) << 8) | tb0;
 }
 
-// Genuine C1 trailer: tb1 = 0x02, seq must match, b4 = (tb0+tb1+tb2+tb3-0x3F) & 0xFF.
-void c1Trailer(uint8_t seq, uint8_t flags, uint32_t &t1, uint32_t &t2) {
-    uint8_t tb0 = seq, tb1 = 0x02, tb2 = flags, tb3 = 0x00;
+// Genuine C1 trailer: seq must match, b4 = (tb0+tb1+tb2+tb3-0x3F) & 0xFF.
+void c1Trailer(uint8_t seq, uint8_t tb1, uint8_t flags, uint32_t &t1, uint32_t &t2) {
+    uint8_t tb0 = seq, tb2 = flags, tb3 = 0x00;
     uint8_t chk = static_cast<uint8_t>(tb0 + tb1 + tb2 + tb3 - 0x3F);
     t1 = (static_cast<uint32_t>(tb3) << 24) | (static_cast<uint32_t>(tb2) << 16) |
          (static_cast<uint32_t>(tb1) << 8) | tb0;
@@ -43,7 +43,8 @@ void c1Trailer(uint8_t seq, uint8_t flags, uint32_t &t1, uint32_t &t2) {
 
 // One complete synthetic frame: C0 + meta + N pixel words + C1 + trailer.
 // `c0flags` is the C0 metadata b2 byte (bit 7 = FPGA interlace flag).
-std::vector<uint32_t> makeFrame(uint32_t seq, uint32_t pixelWords, uint8_t c0flags = 0x04) {
+std::vector<uint32_t> makeFrame(uint32_t seq, uint32_t pixelWords,
+                                uint8_t c0flags = 0x04, uint8_t c1Byte1 = 0x02) {
     std::vector<uint32_t> f;
     f.reserve(pixelWords + 5);
     f.push_back(kC0);
@@ -54,7 +55,7 @@ std::vector<uint32_t> makeFrame(uint32_t seq, uint32_t pixelWords, uint8_t c0fla
     }
     f.push_back(kC1);
     uint32_t t1, t2;
-    c1Trailer(static_cast<uint8_t>(seq), 0x04, t1, t2);
+    c1Trailer(static_cast<uint8_t>(seq), c1Byte1, 0x04, t1, t2);
     f.push_back(t1);
     f.push_back(t2);
     return f;
@@ -108,6 +109,18 @@ public:
 };
 
 } // namespace
+
+TEST_CASE("C1 accepts a different byte 1 with a valid checksum and sequence", "[parser]") {
+    MockStream stream;
+    CountingVideoOutput vo;
+    NullAudioOut ao;
+    RunErrorSink sink;
+    lgx2::Device device{&stream, &vo, &ao, nullptr, &sink};
+    REQUIRE(device.initialise(lgx2::DeviceType::CV710, lgx2::VideoScale::Full));
+
+    stream.call(makeFrame(1, k1080P_WORDS, 0x04, 0x03));
+    REQUIRE(vo.frames == 1);
+}
 
 TEST_CASE("CV-23: exact-size locked frame is presented, corrupt frame is dropped", "[parser]") {
     MockStream stream;
