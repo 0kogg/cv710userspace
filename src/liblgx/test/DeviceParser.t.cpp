@@ -32,9 +32,9 @@ uint32_t c0Meta(uint8_t seq, uint8_t flags) {
            (static_cast<uint32_t>(tb1) << 8) | tb0;
 }
 
-// Genuine C1 trailer: tb1 = 0x02, seq must match, b4 = (tb0+tb1+tb2+tb3-0x3F) & 0xFF.
-void c1Trailer(uint8_t seq, uint8_t flags, uint32_t &t1, uint32_t &t2) {
-    uint8_t tb0 = seq, tb1 = 0x02, tb2 = flags, tb3 = 0x00;
+// Genuine C1 trailer: seq must match, b4 = (tb0+tb1+tb2+tb3-0x3F) & 0xFF.
+void c1Trailer(uint8_t seq, uint8_t tb1, uint8_t flags, uint32_t &t1, uint32_t &t2) {
+    uint8_t tb0 = seq, tb2 = flags, tb3 = 0x00;
     uint8_t chk = static_cast<uint8_t>(tb0 + tb1 + tb2 + tb3 - 0x3F);
     t1 = (static_cast<uint32_t>(tb3) << 24) | (static_cast<uint32_t>(tb2) << 16) |
          (static_cast<uint32_t>(tb1) << 8) | tb0;
@@ -43,7 +43,8 @@ void c1Trailer(uint8_t seq, uint8_t flags, uint32_t &t1, uint32_t &t2) {
 
 // One complete synthetic frame: C0 + meta + N pixel words + C1 + trailer.
 // `c0flags` is the C0 metadata b2 byte (bit 7 = FPGA interlace flag).
-std::vector<uint32_t> makeFrame(uint32_t seq, uint32_t pixelWords, uint8_t c0flags = 0x04) {
+std::vector<uint32_t> makeFrame(uint32_t seq, uint32_t pixelWords,
+                                uint8_t c0flags = 0x04, uint8_t c1Byte1 = 0x02) {
     std::vector<uint32_t> f;
     f.reserve(pixelWords + 5);
     f.push_back(kC0);
@@ -54,7 +55,7 @@ std::vector<uint32_t> makeFrame(uint32_t seq, uint32_t pixelWords, uint8_t c0fla
     }
     f.push_back(kC1);
     uint32_t t1, t2;
-    c1Trailer(static_cast<uint8_t>(seq), 0x04, t1, t2);
+    c1Trailer(static_cast<uint8_t>(seq), c1Byte1, 0x04, t1, t2);
     f.push_back(t1);
     f.push_back(t2);
     return f;
@@ -84,11 +85,16 @@ public:
     int frames = 0;
     uint32_t lastW = 0;
     uint32_t lastH = 0;
+    bool lastInterlaced = false;
     void initialiseVideo(lgx2::VideoScale scale) override { (void)scale; }
     void videoFrameAvailable(uint32_t *image) override { (void)image; frames++; }
     void videoFrameAvailable(uint32_t *image, uint32_t w, uint32_t h) override {
         lastW = w; lastH = h;
         videoFrameAvailable(image);
+    }
+    void videoFrameAvailable(uint32_t *image, uint32_t w, uint32_t h, bool interlaced) override {
+        lastInterlaced = interlaced;
+        videoFrameAvailable(image, w, h);
     }
     void display() override {}
     void shutdownVideo() override {}
@@ -102,12 +108,95 @@ public:
     void shutdownAudio() override {}
 };
 
+class RateTrackingAudioOutput : public NullAudioOut {
+public:
+    uint32_t rate{48000};
+    unsigned clears{0};
+    std::vector<uint32_t> packetRates;
+
+    void clearAudio() override { ++clears; }
+    void setAudioSampleRate(uint32_t newRate) override { rate = newRate; }
+    void audioFrameAvailable(uint32_t *, uint32_t) override { packetRates.push_back(rate); }
+};
+
 class RunErrorSink : public lgx2::ErrorSink {
 public:
     bool catchErrors(const std::function<void()> &run) override { run(); return true; }
 };
 
 } // namespace
+
+TEST_CASE("Confirmed audio rates are adopted before their first packet", "[parser]") {
+    MockStream stream;
+    stream.sig.valid = true;
+    stream.sig.locked = true;
+    stream.sig.audioLocked = true;
+    stream.sig.audioSampleRate = 44100;
+    stream.sig.audioRateValid = true;
+    RateTrackingAudioOutput audio;
+    lgx2::Device device{&stream, nullptr, &audio, nullptr, nullptr};
+    REQUIRE(device.initialise(lgx2::DeviceType::CV710, lgx2::VideoScale::Full));
+    REQUIRE(audio.rate == 44100);
+
+    stream.call(makeFrame(1, k1080P_WORDS));
+    stream.call(makeFrame(2, k1080P_WORDS));
+    std::vector<uint32_t> packet(2 + 512 / 4);
+    packet[0] = 0x58FFFF00u;
+    packet[1] = 0x00020000u; // 512 payload bytes
+
+    stream.sig.audioSampleRate = 96000;
+    stream.sig.audioRateValid = false;
+    stream.call(packet);
+    REQUIRE(audio.packetRates == std::vector<uint32_t>{44100});
+    REQUIRE(audio.clears == 1);
+
+    stream.sig.audioRateValid = true;
+    stream.call(packet);
+    stream.call(packet);
+    REQUIRE(audio.packetRates == std::vector<uint32_t>{44100, 96000, 96000});
+    REQUIRE(audio.clears == 2);
+}
+
+TEST_CASE("C1 accepts a different byte 1 with a valid checksum and sequence", "[parser]") {
+    MockStream stream;
+    CountingVideoOutput vo;
+    NullAudioOut ao;
+    RunErrorSink sink;
+    lgx2::Device device{&stream, &vo, &ao, nullptr, &sink};
+    REQUIRE(device.initialise(lgx2::DeviceType::CV710, lgx2::VideoScale::Full));
+
+    stream.call(makeFrame(1, k1080P_WORDS, 0x04, 0x03));
+    REQUIRE(vo.frames == 1);
+}
+
+TEST_CASE("Same-raster scan changes are confirmed before delivery", "[parser]") {
+    MockStream stream;
+    CountingVideoOutput video;
+    lgx2::Device device{&stream, &video, nullptr, nullptr, nullptr};
+    REQUIRE(device.initialise(lgx2::DeviceType::CV710, lgx2::VideoScale::Full));
+
+    stream.call(makeFrame(1, k1080P_WORDS));
+    REQUIRE(video.frames == 1);
+    REQUIRE_FALSE(video.lastInterlaced);
+
+    for (uint32_t seq = 2; seq <= 5; ++seq) {
+        stream.call(makeFrame(seq, k1080P_WORDS / 2, 0x84));
+        REQUIRE(video.frames == 1);
+    }
+    stream.call(makeFrame(6, k1080P_WORDS / 2, 0x85));
+    REQUIRE(video.frames == 2);
+    REQUIRE(video.lastInterlaced);
+    REQUIRE(video.lastW == 1920);
+    REQUIRE(video.lastH == 1080);
+
+    for (uint32_t seq = 7; seq <= 9; ++seq) {
+        stream.call(makeFrame(seq, k1080P_WORDS));
+        REQUIRE(video.frames == 2);
+    }
+    stream.call(makeFrame(10, k1080P_WORDS));
+    REQUIRE(video.frames == 3);
+    REQUIRE_FALSE(video.lastInterlaced);
+}
 
 TEST_CASE("CV-23: exact-size locked frame is presented, corrupt frame is dropped", "[parser]") {
     MockStream stream;

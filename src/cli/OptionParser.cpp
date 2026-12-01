@@ -94,7 +94,6 @@ bool app::OptionParser::process(int argc, char **argv) {
                 } else {
                     std::cout << "Setting initial video input to: HDMI" << std::endl;
                 }
-                _inputSource = lgx2::VideoInputSource::HDMI;
                 continue;
             }
             case 'S':

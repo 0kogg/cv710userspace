@@ -285,6 +285,7 @@ namespace sdl {
     void SdlVideoOutput::initialiseVideo(lgx2::VideoScale scale) {
         _targetScale = scale;
         _srcWidth = 1920;
+        _srcInterlaced = false;
         _srcHeight = 1080;
         _texWidth = 1920;
         _texHeight = 1080;
@@ -880,6 +881,11 @@ namespace sdl {
     }
 
     void SdlVideoOutput::videoFrameAvailable(uint32_t *image, uint32_t width, uint32_t height) {
+        videoFrameAvailable(image, width, height, false);
+    }
+
+    void SdlVideoOutput::videoFrameAvailable(uint32_t *image, uint32_t width, uint32_t height,
+                                            bool interlaced) {
         if (!image || !_renderer || width < 2 || (width & 1u) != 0 ||
             height == 0 || width > 4096 || height > 4096) {
             return;
@@ -906,11 +912,13 @@ namespace sdl {
         if (targetH < 1) targetH = 1;
 
         if (width != static_cast<uint32_t>(_srcWidth) || height != static_cast<uint32_t>(_srcHeight) ||
-            targetW != _texWidth || targetH != _texHeight || !_texture) {
-            printf("[Video] Input resolution detected: %ux%u -> output texture %dx%d\n", width, height, targetW, targetH);
+            interlaced != _srcInterlaced || targetW != _texWidth || targetH != _texHeight || !_texture) {
+            printf("[Video] Input format detected: %ux%u%s -> output texture %dx%d\n",
+                   width, height, interlaced ? "i" : "p", targetW, targetH);
             fflush(stdout);
             _srcWidth = static_cast<int>(width);
             _srcHeight = static_cast<int>(height);
+            _srcInterlaced = interlaced;
             _texWidth = targetW;
             _texHeight = targetH;
             if (!_colorspaceUserOverride) {
@@ -920,7 +928,7 @@ namespace sdl {
             updateWindowTitle();
             char toastBuf[64];
             snprintf(toastBuf, sizeof(toastBuf), "%dx%d%s", _srcWidth, _srcHeight,
-                     _metrics.signalInfo.interlaced ? "i" : "p");
+                     _srcInterlaced ? "i" : "p");
             _toastText = toastBuf;
             _showOsd = true;
             _osdTimestamp = _lastFrameTime;
@@ -1276,7 +1284,7 @@ namespace sdl {
         char inBuf[64], colBuf[64], audBuf[64], capBuf[64];
         float hwFps = _metrics.signalInfo.measuredFps > 0.0f ? _metrics.signalInfo.measuredFps : 60.0f;
         snprintf(inBuf, sizeof(inBuf), "%dx%d%s  %.2fHz",
-                 _srcWidth, _srcHeight, _metrics.signalInfo.interlaced ? "i" : "p", hwFps);
+                 _srcWidth, _srcHeight, _srcInterlaced ? "i" : "p", hwFps);
 
         const char *csTag = _colorspaceUserOverride ? "Manual" : "Auto";
         snprintf(colBuf, sizeof(colBuf), "%s  %s", colorspaceShortName(_colorspaceMode), csTag);

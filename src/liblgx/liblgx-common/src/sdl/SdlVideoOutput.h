@@ -38,6 +38,8 @@ namespace sdl {
 
         void videoFrameAvailable(uint32_t *image) override;
         void videoFrameAvailable(uint32_t *image, uint32_t width, uint32_t height) override;
+        void videoFrameAvailable(uint32_t *image, uint32_t width, uint32_t height,
+                                 bool interlaced) override;
 
         void display() override;
 
@@ -88,6 +90,7 @@ namespace sdl {
         std::vector<uint32_t> _yuy2ScaledBuffer;
         uint32_t _textureErrorCount{0};
         int _srcWidth{1920};
+        bool _srcInterlaced{false};
         int _srcHeight{1080};
         int _texWidth{1920};
         int _texHeight{1080};

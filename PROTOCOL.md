@@ -80,17 +80,17 @@ A genuine loss that straddles the wrap (e.g. `0xFF` → `0x02`) is still detecte
 When an active video frame completes, the device sends the C1 trailer:
 ```
 Word 0: 0xC1FFFF00  (VIDEO_FRAME_END_MARKER)
-Word 1: 0x38xx02xx  (trailer word 1: [b3][b2][b1][b0])
+Word 1: [b3][b2][b1][b0]  (trailer word 1)
 Word 2: 0x000000xx  (trailer word 2: [b7][b6][b5][b4])
 ```
 
 Byte assignments reversed from `ParseAVerData::updateVideoEndInfo`:
 - `b0`: Sequence number, must match the C0 sequence number (`b0 == c0_seq`).
-- `b1`: Fixed flag byte, equals `0x02`.
+- `b1`: Seen as `0x02` in capture. The validator uses it in the checksum.
 - `b2`: Hardware sync status flag:
   - `0x04`: HDMI clock and raster are locked (stable 1080p frame).
   - `0x14`: HDMI clock is syncing / PLL recovery active (partial or adjusting frame).
-- `b3`: Fixed flag byte, equals `0x38`.
+- `b3`: Seen as `0x38` in capture. The validator uses it in the checksum.
 - `b4`: Trailer validation checksum byte.
 
 The official driver verifies the trailer with:
@@ -102,7 +102,7 @@ bool isTrailerValid = (expectedChecksum == b4) && (b0 == c0_seq);
 ### Active Video Frame Validation
 - Standard 1080p active frame: Exactly `1,036,800` uint32 words (`1920 x 1080 / 2`).
 - During HDMI sync locking (`b2 & 0x10`, e.g. `0x14`), the frame is partial/adjusting and is dropped so the parser can resynchronize on the next `C0`.
-- C1 trailers with fewer than `40,000` accumulated words fail trailer validation and are dropped.
+- Userspace drops frames with fewer than `40,000` accumulated words even when the C1 trailer is valid.
 - Frames (and interlaced fields) whose word count does not match the locked mode's exact target word count (`mode.targetWords` / `strideWords * fieldLines`) are dropped rather than padded, because a single lost or duplicated word shifts every following scanline.
 
 ---

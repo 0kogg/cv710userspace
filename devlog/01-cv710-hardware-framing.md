@@ -58,11 +58,11 @@ Word 2: [b7][b6][b5][b4]  (trailer word 2)
 
 Byte assignments:
 - `b0`: Sequence number, verified to match the C0 sequence number (`b0 == c0_seq`).
-- `b1`: Fixed flag byte, equals `0x02`.
+- `b1`: Seen as `0x02` in capture. The macOS validator uses it in the checksum.
 - `b2`: Hardware sync status flag:
   - `0x04`: Full 1080p frame lock confirmed.
   - `0x14`: HDMI clock syncing or PLL recovering (partial frame).
-- `b3`: Fixed flag byte, equals `0x38`.
+- `b3`: Seen as `0x38` in capture. The macOS validator uses it in the checksum.
 - `b4`: Trailer validation checksum byte (lowest byte of trailer word 2).
 
 The vendor checksum formula:

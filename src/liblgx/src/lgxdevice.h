@@ -54,6 +54,7 @@ namespace lgx2 {
         // 0 RGB limited, 1 RGB full, 2 YCbCr601 limited, 3 YCbCr709 limited,
         // 6 YCbCr601 full, 7 YCbCr709 full, others xvYCC/sYCC/opRGB.
         uint8_t aviColorspace{1};
+        bool audioRateValid{false}; // current rate confirmed by the receiver
     };
 
     struct DisplayMetrics {
@@ -116,6 +117,12 @@ namespace lgx2 {
             (void)width;
             (void)height;
             videoFrameAvailable(image);
+        }
+
+        virtual void videoFrameAvailable(uint32_t *image, uint32_t width, uint32_t height,
+                                         bool interlaced) {
+            (void)interlaced;
+            videoFrameAvailable(image, width, height);
         }
 
         virtual void display() = 0;
@@ -263,11 +270,9 @@ namespace lgx2 {
         // the only remaining cure, instead of looping forever.
         static constexpr uint32_t kMaxAutoResyncs = 2;
 
-        // Resolution stability hysteresis
-        uint32_t _activeWidth{1920};
-        uint32_t _activeHeight{1080};
-        uint32_t _pendingWidth{0};
-        uint32_t _pendingHeight{0};
+        // Confirm a new raster or scan mode before delivering it to outputs.
+        VideoMode _activeMode{1920, 1080, CV710_1080P_FRAME_WORDS, "1080p", true, false};
+        VideoMode _pendingMode{};
         uint32_t _pendingCount{0};
 
         bool _inVideo{false};
@@ -279,6 +284,7 @@ namespace lgx2 {
         std::chrono::steady_clock::time_point _lastValidVideoTime{};
         uint32_t _consecutiveValidFrames{0};
         bool _audioMuted{true};
+        uint32_t _audioSampleRate{0};
 
         uint64_t _videoFrameCount{0};
         uint32_t _maxVideoFrameSize{0};
@@ -319,9 +325,10 @@ namespace lgx2 {
         // per episode) once a persistent corrupt streak builds up.
         void noteCorruptFrame(uint32_t frameWords, const char *modeName, const char *reason);
 
-        void produceVideoData(uint32_t frameSize, uint32_t width, uint32_t height, uint8_t *data);
+        void produceVideoData(const VideoMode &mode, uint32_t *data);
 
         void produceAudioData(uint8_t *data, uint32_t byteLength);
+        void adoptAudioSampleRate(const VideoSignalInfo &signal);
     };
 
 }

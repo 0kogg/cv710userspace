@@ -138,16 +138,18 @@ namespace sdl {
 
     void SdlAudioOutput::setAudioSampleRate(uint32_t sampleRate) {
         if (sampleRate == 0 || sampleRate == _currentSampleRate) return;
-        _currentSampleRate = sampleRate;
         if (_stream) {
             SDL_AudioSpec srcSpec{};
             srcSpec.format = SDL_AUDIO_S16LE;
             srcSpec.channels = 2;
             srcSpec.freq = static_cast<int>(sampleRate);
-            SDL_SetAudioStreamFormat(_stream, &srcSpec, nullptr);
+            if (!SDL_SetAudioStreamFormat(_stream, &srcSpec, nullptr)) {
+                throw std::runtime_error(SDL_GetError());
+            }
             printf("[Audio] Output sample rate dynamically switched to: %u Hz\n", sampleRate);
             fflush(stdout);
         }
+        _currentSampleRate = sampleRate;
     }
 
     void SdlAudioOutput::audioFrameAvailable(uint32_t *audio, uint32_t byteLength) {
