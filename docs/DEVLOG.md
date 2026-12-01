@@ -64,3 +64,25 @@ frame-liveness limit and 200 ms settle interval.
 Hardware checks pending include 1080p↔720p, a same-raster scan switch,
 50↔60 Hz, a loopback reader holding an old format, and missing and
 unsupported HDMI signals during capture.
+
+## 2026-12-01 — Source selection and CLI
+
+The macOS `Device::setVideoInputSource` at `0x3a32` returns
+early at `0x3a4c` when the requested source already matches the
+current source. The macOS RECentral executable identifies a source
+transition with `MAIN_INPUT_VIDEO_SOURCE_DID_CHANGED_NOTIFICATION`.
+The CLI initializes HDMI during bootstrap. Both captured bootstrap
+variants finish with IO registers `00=08`, `01=06`, `02=fc` and
+`05=2c`, so the CLI no longer repeats those receiver writes after
+capture has started. `-i hdmi` and the component warning remain
+available.
+
+The Windows INF sets `ENABLE_SCALER=1` and `UserEnableScaler=0`.
+The Windows RECentral archive's `profile.xml` contains
+`VideoSource Input="HDMI"` and recording presets such as
+`Resolution="1920x1080"` and `Fps="30"` under other device profiles.
+Userspace stays source-paced with conversion opt-in. Component
+calibration, live receiver-table writes, hardware stream restarts
+on source changes and the Windows recording and streaming graphs
+remain outside the verified CLI behavior. Hardware verification of
+cold startup and HDMI reconnect is pending.

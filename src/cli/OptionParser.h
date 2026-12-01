@@ -20,7 +20,6 @@ namespace app {
         lgx2::VideoScale scale();
         const std::string &colorspace() const { return _colorspace; }
         const std::string &aspect() const { return _aspect; }
-        lgx2::VideoInputSource inputSource() const { return _inputSource; }
         bool fastBootstrap() const { return _fastBootstrap; }
 
         // CV-28: CVX8897 hardware frame-rate conversion request ("" = leave alone).
@@ -43,7 +42,6 @@ namespace app {
         lgx2::VideoScale _scale{lgx2::VideoScale::Full};
         std::string _colorspace{""};
         std::string _aspect{""};
-        lgx2::VideoInputSource _inputSource{lgx2::VideoInputSource::HDMI};
         bool _fastBootstrap{true};
         std::string _audioDevice{""};
         bool _audioLoopback{false};

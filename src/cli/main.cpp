@@ -85,9 +85,6 @@ int main(int argc, char **argv) {
             return 1;
         }
 
-        lgx2::VideoInputSource currentSource = optionParser.inputSource();
-        device.setVideoInput(currentSource);
-
         signal(SIGTERM, [](int) {
             do_exit = 1;
         });
