@@ -18,6 +18,48 @@ namespace {
     // CV-28f: 7-bit I2C address of the PCA9539 GPIO expander that drives the
     // CVX8897 reset / output-enable lines (vendor CPCA9539A, 8-bit 0xE8).
     constexpr uint8_t kPca9539Addr = 0x74;
+    constexpr uint32_t kAudioRates[] = {0, 32000, 44100, 48000, 88200, 96000, 176400, 192000};
+
+    template <typename Read>
+    uint32_t readAudioClockRate(const Read &read) {
+        uint8_t presence, acr[5], secondCts[3], ctsTolerance;
+        if (read(0x20, 0x65, &presence, 1) || !(presence & 0x02) ||
+            read(0x34, 0x5B, acr, sizeof(acr)) ||
+            read(0x34, 0x5B, secondCts, sizeof(secondCts)) ||
+            read(0x34, 0x10, &ctsTolerance, 1)) {
+            return 0;
+        }
+        const auto decodeCts = [](const uint8_t *bytes) {
+            return (bytes[0] << 12) | (bytes[1] << 4) | (bytes[2] >> 4);
+        };
+        const int cts = decodeCts(acr);
+        const int n = ((acr[2] & 0x0F) << 16) | (acr[3] << 8) | acr[4];
+        if (!cts || !n || std::abs(cts - decodeCts(secondCts)) > (ctsTolerance & 0x3F)) {
+            return 0;
+        }
+        uint8_t mhz, secondMhz, fraction;
+        if (read(0x34, 0x06, &mhz, 1) || !mhz ||
+            read(0x34, 0x06, &secondMhz, 1) || std::abs(mhz - secondMhz) > 1 ||
+            read(0x34, 0x3B, &fraction, 1)) {
+            return 0;
+        }
+
+        // ADV7604 TMDS frequency as used by the macOS CV710 ACR estimator.
+        const uint64_t tmdsKHz = mhz * 1000 + ((fraction >> 4) & 3) * 320;
+        const uint64_t divisor = 128u * cts;
+        const int64_t measured = (tmdsKHz * 1000 * n + divisor / 2) / divisor;
+        uint32_t closestRate = 0;
+        int64_t closestError = 5000;
+        for (const auto rate : kAudioRates) {
+            if (rate == 0) continue;
+            const auto error = std::abs(measured - rate);
+            if (error <= closestError) {
+                closestRate = rate;
+                closestError = error;
+            }
+        }
+        return closestRate;
+    }
 
     // Compare the fields that drive mode detection / HUD / audio so a flaky I2C
     // read cannot be mistaken for a real signal change.
@@ -26,6 +68,7 @@ namespace {
                a.interlaced == b.interlaced &&
                a.activeWidth == b.activeWidth && a.activeHeight == b.activeHeight &&
                a.vidStd == b.vidStd && a.audioSampleRate == b.audioSampleRate &&
+               a.audioRateValid == b.audioRateValid &&
                a.audioLocked == b.audioLocked && a.aviColorspace == b.aviColorspace &&
                std::fabs(a.measuredFps - b.measuredFps) < 0.5f;
     }
@@ -556,46 +599,35 @@ namespace libusb {
         // audio after repeated reconnects).
         bool audioLocked = (audioStatus & 0x01) != 0 && (audFreqByte & 0x01) != 0;
 
-        // Sample rate comes from the received Audio InfoFrame on the INFOFRAME
-        // page (slave 0x3e), never from 0x18. Layout per CEA-861 / Linux
-        // hdmi_audio_infoframe_unpack: payload byte 1 bits 4:2 = sample rate.
-        // If the infoframe is absent or unreadable we keep the last known-good
-        // rate rather than inventing one.
+        // Keep the last rate for telemetry and track whether this poll
+        // independently confirmed the current source rate.
         uint32_t audRate = 48000;
+        uint32_t detectedRate = 0;
         float fps = 60.0f;
         {
             std::lock_guard<std::mutex> lock(_signalMutex);
             audRate = _lastSignalInfo.audioSampleRate;
             fps = _lastSignalInfo.measuredFps;
         }
-        switch (audRate) {
-            case 32000: case 44100: case 48000: case 88200:
-            case 96000: case 176400: case 192000: break;
-            default: audRate = 48000; break; // sanitise a previously latched bad value
-        }
+        bool rateReadFailed = false;
         if (audioLocked && (ioPresence & 0x02) != 0) {
             uint8_t aifHead[3] = {0, 0, 0};
-            if (rd(0x3e, 0xE3, aifHead, 3) == 0 &&
+            rateReadFailed = rd(0x3e, 0xE3, aifHead, 3) != 0;
+            if (!rateReadFailed &&
                 aifHead[0] == 0x84 && aifHead[1] == 0x01 && aifHead[2] == 0x0A) {
                 // ADV7604 payload window: 0x1C = checksum, 0x1D = DB1
                 // (channels/coding type), 0x1E = DB2 (sample size + rate
                 // code in bits 4:2, per hdmi_audio_infoframe_unpack).
                 uint8_t aifPayload[3] = {0, 0, 0};
-                if (rd(0x3e, 0x1C, aifPayload, 3) == 0) {
-                    switch ((aifPayload[2] >> 2) & 0x07) {
-                        case 1: audRate = 32000; break;
-                        case 2: audRate = 44100; break;
-                        case 3: audRate = 48000; break;
-                        case 4: audRate = 88200; break;
-                        case 5: audRate = 96000; break;
-                        case 6: audRate = 176400; break;
-                        case 7: audRate = 192000; break;
-                        default: break; // 0 = "refer to stream header", keep current
-                    }
-                }
+                rateReadFailed = rd(0x3e, 0x1C, aifPayload, 3) != 0;
+                if (!rateReadFailed) detectedRate = kAudioRates[(aifPayload[2] >> 2) & 0x07];
             }
-            if (stopRequested()) return;
         }
+        if (tmdsLocked && audioLocked && !rateReadFailed && detectedRate == 0) {
+            detectedRate = readAudioClockRate(rd);
+        }
+        if (stopRequested()) return;
+        if (detectedRate != 0) audRate = detectedRate;
 
         // Colorspace: HDMI map 0x53 low nibble (Linux hdmi_color_space_txt).
         // Store the RAW code (0 RGB limited, 1 RGB full, 2 YCbCr601 limited,
@@ -661,6 +693,7 @@ namespace libusb {
         info.vidStd = vidStd;
         info.audioSampleRate = audRate;
         info.audioLocked = audioLocked;
+        info.audioRateValid = detectedRate != 0;
         info.measuredFps = fps;
         info.aviColorspace = aviCs;
 

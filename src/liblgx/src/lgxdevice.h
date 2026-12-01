@@ -54,6 +54,7 @@ namespace lgx2 {
         // 0 RGB limited, 1 RGB full, 2 YCbCr601 limited, 3 YCbCr709 limited,
         // 6 YCbCr601 full, 7 YCbCr709 full, others xvYCC/sYCC/opRGB.
         uint8_t aviColorspace{1};
+        bool audioRateValid{false}; // current rate confirmed by the receiver
     };
 
     struct DisplayMetrics {
@@ -279,6 +280,7 @@ namespace lgx2 {
         std::chrono::steady_clock::time_point _lastValidVideoTime{};
         uint32_t _consecutiveValidFrames{0};
         bool _audioMuted{true};
+        uint32_t _audioSampleRate{0};
 
         uint64_t _videoFrameCount{0};
         uint32_t _maxVideoFrameSize{0};
@@ -322,6 +324,7 @@ namespace lgx2 {
         void produceVideoData(uint32_t frameSize, uint32_t width, uint32_t height, uint8_t *data);
 
         void produceAudioData(uint8_t *data, uint32_t byteLength);
+        void adoptAudioSampleRate(const VideoSignalInfo &signal);
     };
 
 }

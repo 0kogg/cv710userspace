@@ -55,6 +55,7 @@ namespace lgx2 {
 
             if (_videoOutput) _videoOutput->initialiseVideo(videoScale);
             if (_audioOutput) _audioOutput->initialiseAudio();
+            _audioSampleRate = 0;
 
             _stream->queryVideoSignalStatus();
 
@@ -77,6 +78,7 @@ namespace lgx2 {
                 }
             }
 
+            adoptAudioSampleRate(_stream->getVideoSignalInfo());
             _stream->queueFrameRead(&_onFrameData);
         };
         if (_errorSink) {
@@ -93,7 +95,7 @@ namespace lgx2 {
             if (!_audioMuted) {
                 _audioMuted = true;
                 _consecutiveValidFrames = 0;
-                _audioOutput->clearAudio();
+                if (_audioOutput) _audioOutput->clearAudio();
             }
         }
 
@@ -114,7 +116,6 @@ namespace lgx2 {
                     if (_audioOutput) _audioOutput->clearAudio();
                 }
             }
-            if (_audioOutput) _audioOutput->setAudioSampleRate(sig.audioSampleRate);
             if (_videoOutput) _videoOutput->updateMetrics({sig, _measuredFps, _validFrames, _droppedFrames});
         }
 
@@ -278,6 +279,7 @@ namespace lgx2 {
             lgx2::VideoSignalInfo sig = _stream ? _stream->getVideoSignalInfo() : lgx2::VideoSignalInfo{};
             const bool audioAllowed = !sig.valid || (sig.locked && !sig.outOfRange && sig.audioLocked);
             if (audioAllowed && !_audioMuted && _consecutiveValidFrames >= 2) {
+                adoptAudioSampleRate(sig);
                 produceAudioData(reinterpret_cast<uint8_t *>(_frameBuilder.completeAudioFrame()), collectedBytes);
             } else {
                 _frameBuilder.clearAudio();
@@ -830,6 +832,17 @@ namespace lgx2 {
             _minVideoFrameSize = UINT32_MAX;
             _maxVideoFrameSize = 0;
         }
+    }
+
+    void Device::adoptAudioSampleRate(const VideoSignalInfo &signal) {
+        if (!_audioOutput || !signal.valid || !signal.locked || signal.outOfRange ||
+            !signal.audioLocked || !signal.audioRateValid || signal.audioSampleRate == 0 ||
+            signal.audioSampleRate == _audioSampleRate) {
+            return;
+        }
+        _audioOutput->clearAudio();
+        _audioOutput->setAudioSampleRate(signal.audioSampleRate);
+        _audioSampleRate = signal.audioSampleRate;
     }
 
     void Device::produceAudioData(uint8_t *data, uint32_t byteLength) {

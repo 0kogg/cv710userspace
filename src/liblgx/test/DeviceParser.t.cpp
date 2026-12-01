@@ -103,12 +103,54 @@ public:
     void shutdownAudio() override {}
 };
 
+class RateTrackingAudioOutput : public NullAudioOut {
+public:
+    uint32_t rate{48000};
+    unsigned clears{0};
+    std::vector<uint32_t> packetRates;
+
+    void clearAudio() override { ++clears; }
+    void setAudioSampleRate(uint32_t newRate) override { rate = newRate; }
+    void audioFrameAvailable(uint32_t *, uint32_t) override { packetRates.push_back(rate); }
+};
+
 class RunErrorSink : public lgx2::ErrorSink {
 public:
     bool catchErrors(const std::function<void()> &run) override { run(); return true; }
 };
 
 } // namespace
+
+TEST_CASE("Confirmed audio rates are adopted before their first packet", "[parser]") {
+    MockStream stream;
+    stream.sig.valid = true;
+    stream.sig.locked = true;
+    stream.sig.audioLocked = true;
+    stream.sig.audioSampleRate = 44100;
+    stream.sig.audioRateValid = true;
+    RateTrackingAudioOutput audio;
+    lgx2::Device device{&stream, nullptr, &audio, nullptr, nullptr};
+    REQUIRE(device.initialise(lgx2::DeviceType::CV710, lgx2::VideoScale::Full));
+    REQUIRE(audio.rate == 44100);
+
+    stream.call(makeFrame(1, k1080P_WORDS));
+    stream.call(makeFrame(2, k1080P_WORDS));
+    std::vector<uint32_t> packet(2 + 512 / 4);
+    packet[0] = 0x58FFFF00u;
+    packet[1] = 0x00020000u; // 512 payload bytes
+
+    stream.sig.audioSampleRate = 96000;
+    stream.sig.audioRateValid = false;
+    stream.call(packet);
+    REQUIRE(audio.packetRates == std::vector<uint32_t>{44100});
+    REQUIRE(audio.clears == 1);
+
+    stream.sig.audioRateValid = true;
+    stream.call(packet);
+    stream.call(packet);
+    REQUIRE(audio.packetRates == std::vector<uint32_t>{44100, 96000, 96000});
+    REQUIRE(audio.clears == 2);
+}
 
 TEST_CASE("C1 accepts a different byte 1 with a valid checksum and sequence", "[parser]") {
     MockStream stream;
