@@ -38,9 +38,11 @@ void v4l::V4LFrameOutput::initialiseVideo(lgx2::VideoScale) {
 }
 
 bool v4l::V4LFrameOutput::negotiateFormat(uint32_t width, uint32_t height) {
-    if (width == 0 || height == 0) return false;
+    if (width == 0 || height == 0 || height > _bufferCapacity / 2 / width) return false;
+    const size_t frameBytes = static_cast<size_t>(width) * height * 2;
     if (width == _width && height == _height) return true;
 
+    _newFrame = false;
     struct v4l2_format v {};
     v.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
     if (ioctl(_v4l2fd, VIDIOC_G_FMT, &v) == -1) {
@@ -51,19 +53,25 @@ bool v4l::V4LFrameOutput::negotiateFormat(uint32_t width, uint32_t height) {
     v.fmt.pix.height = height;
     v.fmt.pix.pixelformat = V4L2_PIX_FMT_YUYV;
     v.fmt.pix.bytesperline = width * 2;
-    v.fmt.pix.sizeimage = width * height * 2;
+    v.fmt.pix.sizeimage = frameBytes;
     v.fmt.pix.field = V4L2_FIELD_NONE;
     if (ioctl(_v4l2fd, VIDIOC_S_FMT, &v) == -1) {
         fprintf(stderr, "[V4L] Cannot set loopback format to %ux%u\n", width, height);
         return false;
     }
 
-    _width = v.fmt.pix.width;
-    _height = v.fmt.pix.height;
-    _frameBytes = static_cast<size_t>(_width) * _height * 2;
-    if (_frameBytes > _bufferCapacity) {
-        _frameBytes = _bufferCapacity;
+    const auto &format = v.fmt.pix;
+    if (format.width != width || format.height != height ||
+        format.pixelformat != V4L2_PIX_FMT_YUYV || format.field != V4L2_FIELD_NONE ||
+        format.bytesperline != width * 2 || format.sizeimage != frameBytes) {
+        _width = 0;
+        _height = 0;
+        _frameBytes = 0;
+        return false;
     }
+    _width = width;
+    _height = height;
+    _frameBytes = frameBytes;
     printf("[V4L] Output format set to %ux%u YUYV (%zu bytes/frame)\n",
            _width, _height, _frameBytes);
     fflush(stdout);
@@ -87,17 +95,15 @@ void v4l::V4LFrameOutput::videoFrameAvailable(uint32_t *image, uint32_t width, u
             // The consumer may be holding a fixed format; drop rather than
             // corrupt the loopback stream with a wrongly sized frame.
             if (++_droppedMismatch <= 5 || (_droppedMismatch % 120) == 0) {
-                printf("[V4L] Dropped %ux%u frame: loopback format still %ux%u\n",
-                       width, height, _width, _height);
+                printf("[V4L] Dropped %ux%u frame: loopback did not accept the requested YUYV layout\n",
+                       width, height);
                 fflush(stdout);
             }
             return;
         }
     }
 
-    size_t bytes = static_cast<size_t>(width) * height * 2;
-    if (bytes > _bufferCapacity) bytes = _bufferCapacity;
-    memcpy(_frameBuffer, image, bytes);
+    memcpy(_frameBuffer, image, _frameBytes);
     _newFrame = true;
 }
 

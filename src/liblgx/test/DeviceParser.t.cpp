@@ -85,11 +85,16 @@ public:
     int frames = 0;
     uint32_t lastW = 0;
     uint32_t lastH = 0;
+    bool lastInterlaced = false;
     void initialiseVideo(lgx2::VideoScale scale) override { (void)scale; }
     void videoFrameAvailable(uint32_t *image) override { (void)image; frames++; }
     void videoFrameAvailable(uint32_t *image, uint32_t w, uint32_t h) override {
         lastW = w; lastH = h;
         videoFrameAvailable(image);
+    }
+    void videoFrameAvailable(uint32_t *image, uint32_t w, uint32_t h, bool interlaced) override {
+        lastInterlaced = interlaced;
+        videoFrameAvailable(image, w, h);
     }
     void display() override {}
     void shutdownVideo() override {}
@@ -162,6 +167,35 @@ TEST_CASE("C1 accepts a different byte 1 with a valid checksum and sequence", "[
 
     stream.call(makeFrame(1, k1080P_WORDS, 0x04, 0x03));
     REQUIRE(vo.frames == 1);
+}
+
+TEST_CASE("Same-raster scan changes are confirmed before delivery", "[parser]") {
+    MockStream stream;
+    CountingVideoOutput video;
+    lgx2::Device device{&stream, &video, nullptr, nullptr, nullptr};
+    REQUIRE(device.initialise(lgx2::DeviceType::CV710, lgx2::VideoScale::Full));
+
+    stream.call(makeFrame(1, k1080P_WORDS));
+    REQUIRE(video.frames == 1);
+    REQUIRE_FALSE(video.lastInterlaced);
+
+    for (uint32_t seq = 2; seq <= 5; ++seq) {
+        stream.call(makeFrame(seq, k1080P_WORDS / 2, 0x84));
+        REQUIRE(video.frames == 1);
+    }
+    stream.call(makeFrame(6, k1080P_WORDS / 2, 0x85));
+    REQUIRE(video.frames == 2);
+    REQUIRE(video.lastInterlaced);
+    REQUIRE(video.lastW == 1920);
+    REQUIRE(video.lastH == 1080);
+
+    for (uint32_t seq = 7; seq <= 9; ++seq) {
+        stream.call(makeFrame(seq, k1080P_WORDS));
+        REQUIRE(video.frames == 2);
+    }
+    stream.call(makeFrame(10, k1080P_WORDS));
+    REQUIRE(video.frames == 3);
+    REQUIRE_FALSE(video.lastInterlaced);
 }
 
 TEST_CASE("CV-23: exact-size locked frame is presented, corrupt frame is dropped", "[parser]") {

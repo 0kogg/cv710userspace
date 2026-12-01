@@ -561,35 +561,40 @@ namespace lgx2 {
                                 // keep parser lock intact, but do not switch mode or
                                 // forward frames to V4L2/SDL, and keep audio muted.
                                 _fieldsWoven = 0;
+                                _pendingCount = 0;
                                 _consecutiveValidFrames = 0;
                                 if (!_audioMuted) {
                                     _audioMuted = true;
                                     if (_audioOutput) _audioOutput->clearAudio();
                                 }
                             } else {
-                                // Check mode stability hysteresis: require 4 consecutive matching frames
-                                if (mode.width == _activeWidth && mode.height == _activeHeight) {
+                                const auto sameFormat = [&mode](const VideoMode &other) {
+                                    return mode.width == other.width && mode.height == other.height &&
+                                           mode.interlaced == other.interlaced;
+                                };
+                                const uint32_t expectedWords = mode.interlaced
+                                        ? mode.targetWords / 2 : mode.targetWords;
+                                if (sameFormat(_activeMode) || frameWords != expectedWords) {
                                     _pendingCount = 0;
                                 } else {
-                                    if (mode.width == _pendingWidth && mode.height == _pendingHeight) {
-                                        _pendingCount++;
-                                        if (_pendingCount >= 4) {
-                                            printf("[Video] Mode switch locked: %ux%u (%s)\n", mode.width, mode.height, mode.name);
-                                            fflush(stdout);
-                                            _activeWidth = _pendingWidth;
-                                            _activeHeight = _pendingHeight;
-                                            _pendingCount = 0;
-                                            _fieldsWoven = 0; // CV-04: drop half-woven old-mode fields
-                                        }
-                                    } else {
-                                        _pendingWidth = mode.width;
-                                        _pendingHeight = mode.height;
-                                        _pendingCount = 1;
+                                    if (!sameFormat(_pendingMode)) _pendingCount = 0;
+                                    _pendingMode = mode;
+                                    if (++_pendingCount >= 4) {
+                                        printf("[Video] Mode switch locked: %ux%u%s (%s)\n",
+                                               mode.width, mode.height, mode.interlaced ? "i" : "p", mode.name);
+                                        fflush(stdout);
+                                        _activeMode = mode;
+                                        _pendingCount = 0;
+                                        _fieldsWoven = 0;
+                                        _deviceParityReliable = false;
+                                        _lastDeviceParity = -1;
+                                        _deviceParityChanges = 0;
+                                        _weaveToggle = false;
                                     }
                                 }
 
                                 // Only deliver frame if it matches the locked active mode
-                                if (mode.width == _activeWidth && mode.height == _activeHeight) {
+                                if (sameFormat(_activeMode)) {
                                     if (mode.interlaced) {
                                         if (_interlacedBuffer.size() < mode.targetWords) {
                                             _interlacedBuffer.resize(mode.targetWords, 0x80108010u);
@@ -642,12 +647,11 @@ namespace lgx2 {
                                                 _skewRun = 0;
                                                 if (_validFrames <= 5 || (_validFrames % 120) == 0) {
                                                     printf("[Video] Woven interlaced frame: %ux%u b2=0x%02x hwInt=%d parityReliable=%d fieldWords=%u\n",
-                                                           _activeWidth, _activeHeight, _currentFieldFlags,
+                                                           mode.width, mode.height, _currentFieldFlags,
                                                            (_currentFieldFlags & 0x80) != 0, _deviceParityReliable, frameWords);
                                                     fflush(stdout);
                                                 }
-                                                produceVideoData(mode.targetWords, _activeWidth, _activeHeight,
-                                                                 reinterpret_cast<uint8_t *>(_interlacedBuffer.data()));
+                                                produceVideoData(mode, _interlacedBuffer.data());
                                             }
                                         }
                                     } else {
@@ -656,8 +660,7 @@ namespace lgx2 {
                                         } else {
                                             _validFrames++;
                                             _skewRun = 0;
-                                            produceVideoData(mode.targetWords, _activeWidth, _activeHeight,
-                                                             reinterpret_cast<uint8_t *>(_frameBuilder.videoFrameData()));
+                                            produceVideoData(mode, _frameBuilder.videoFrameData());
                                         }
                                     }
                                 } else {
@@ -674,6 +677,7 @@ namespace lgx2 {
                             _droppedFrames++;
                             _consecutiveValidFrames = 0;
                             _fieldsWoven = 0;
+                            _pendingCount = 0;
                         } else if (frameWords > 0) {
                             if (frameWords != _lastLoggedFrameWords || (++_sizeLogCount % 60) == 0) {
                                 printf("[Video] Unmatched frameWords: %u (expected 1080p: ~1036800, 720p: ~460800, 1080i: ~518400)\n", frameWords);
@@ -681,6 +685,7 @@ namespace lgx2 {
                                 _lastLoggedFrameWords = frameWords;
                             }
                             _fieldsWoven = 0;
+                            _pendingCount = 0;
                             noteCorruptFrame(frameWords, "unknown", "unmatched frame size");
                         }
                         _frameBuilder.clearVideo();
@@ -764,7 +769,8 @@ namespace lgx2 {
         }
     }
 
-    void Device::produceVideoData(uint32_t frameSize, uint32_t width, uint32_t height, uint8_t *data) {
+    void Device::produceVideoData(const VideoMode &mode, uint32_t *data) {
+        const uint32_t frameSize = mode.targetWords;
         const lgx2::VideoSignalInfo sig = _stream ? _stream->getVideoSignalInfo() : lgx2::VideoSignalInfo{};
         const bool videoAllowed = !sig.valid || (sig.locked && !sig.outOfRange);
         if (!videoAllowed) {
@@ -777,7 +783,7 @@ namespace lgx2 {
         }
 
         if (_videoOutput) {
-            _videoOutput->videoFrameAvailable((uint32_t *) data, width, height);
+            _videoOutput->videoFrameAvailable(data, mode.width, mode.height, mode.interlaced);
         }
 
         auto now = std::chrono::steady_clock::now();
@@ -801,7 +807,7 @@ namespace lgx2 {
         if (_verbose) {
             if (_validFrames <= 5 || (_validFrames % 60) == 0) {
                 printf("[Debug] produceVideoData: valid=%u, drops=%u, %ux%u (%u words)\n",
-                       _validFrames, _droppedFrames, width, height, frameSize);
+                       _validFrames, _droppedFrames, mode.width, mode.height, frameSize);
                 fflush(stdout);
             }
         }
@@ -881,6 +887,7 @@ namespace lgx2 {
         _lastDeviceParity = -1;
         _deviceParityChanges = 0;
         _weaveToggle = false;
+        _pendingCount = 0;
         _lastSeq = -1;
         _consecutiveValidFrames = 0;
         _audioMuted = true;
