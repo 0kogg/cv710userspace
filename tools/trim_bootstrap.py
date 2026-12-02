@@ -18,8 +18,9 @@ Why this is safe (same end state, fewer transfers):
    collapsing does not change the final register state. Blocks whose last
    iteration differs are outside the collapsed run and are preserved verbatim.
 
-3. FPGA/FX3 vendor commands (0x03/0x05/0x06/0x07/0x08/0x09/0x0B/0x0E ...) and
-   their request/response pairs are kept intact and in order.
+3. FPGA/FX3 vendor commands (0x03/0x0E ...) and their request/response pairs
+   are kept intact and in order (AT88SC CryptoMemory commands 0x05..0x09 were
+   stripped from commanddata_cv710.cpp to avoid burning attempt counters).
 
 Net effect: identical write sequence, identical final state, 8x fewer USB
 transfers (all I2C polling round-trips removed).
