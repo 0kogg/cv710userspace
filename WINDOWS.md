@@ -11,6 +11,8 @@ some third-party software needs to be used.
 
 **Please note, this is almost certainly not going to be a great experience compared to the official driver, but it's an option.**
 
+> **Warning — Official Windows driver compatibility:** Binding WinUSB/Zadig or using third-party tools carries a chance that your CV710 will stop working with the official AVerMedia Windows driver. Additionally, older builds that replayed AT88SC CryptoMemory commands permanently locked the card's hardware authentication counters (`0x00`), which irreversibly prevents the official AVerMedia driver from working (while current AT88-stripped builds still work on locked cards, they cannot unlock an already-locked chip). Use at your own risk.
+
 ## Building
 The following steps describe cross-compiling from Linux for Windows.
 

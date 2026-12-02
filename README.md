@@ -100,6 +100,7 @@ CV710 to restore native cadence.
 
 ## Project notes
 
+- **Official Windows driver compatibility notice:** Using this software (or previously running older builds that replayed AT88SC commands, or replacing the Windows USB driver via Zadig/WinUSB) carries a chance that the device will stop working with the official AVerMedia driver on Windows. In particular, older captures that replayed AT88SC CryptoMemory challenges permanently decrement the hardware's non-volatile authentication counters to `0x00`, which causes the official Windows/macOS driver (`CryptoCheck`) to reject the card (irreversible on the chip). While current builds strip all AT88SC commands, there is still a chance the card may stop working with the official driver on Windows. Use at your own risk.
 - The preview supports unencrypted HDMI. Component capture remains unsupported.
 - See [PROTOCOL.md](PROTOCOL.md) for USB framing and [ISSUES.md](ISSUES.md)
   for known limitations and troubleshooting.
